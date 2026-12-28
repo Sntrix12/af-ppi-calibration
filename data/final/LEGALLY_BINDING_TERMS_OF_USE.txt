@@ -1,0 +1,88 @@
+LEGALLY BINDING TERMS OF USE
+
+This information is subject to AlphaFold Server Output Terms of Use found at alphafoldserver.com/output-terms
+
+(https://alphafoldserver.com/output-terms)
+
+WHAT THIS NOTICE COVERS
+
+Any AlphaFold Server output used in this repository, and anything
+substantially derived from it ("Derivatives"), is subject to the AlphaFold
+Server Output Terms of Use. In this repository that means the scores from the
+AlphaFold Server arm of the benchmark (the af3_server rows, e.g.
+data/final/scores_blind_af3.csv) and any analysis computed from them. Scores
+from the ColabFold arm are not AlphaFold Server output.
+
+This repository's code is under the MIT licence (see LICENSE). That licence
+does not apply to AlphaFold Server output or its Derivatives, which remain
+subject to the terms below, including the non-commercial restriction.
+
+Because the Terms require it (clause 4.2) where additional or different terms
+such as an open-source licence accompany Output or Derivatives, the "Use
+restrictions" section of the Terms is reproduced below word for word, copied
+from the terms_of_use.md file delivered with the AlphaFold Server output. The
+version of the Terms in effect on the date the output was generated is the one
+that applies. Read the full Terms at the address above; this file reproduces
+only the Use restrictions section.
+
+----------------------------------------------------------------------------
+USE RESTRICTIONS (reproduced verbatim from AlphaFold Server Output Terms of Use)
+----------------------------------------------------------------------------
+
+## Use restrictions
+
+AlphaFold Server belongs to us. We make Output available free of charge, for
+non-commercial use only, in accordance with following use restrictions. You must
+not use nor allow others to use Output or Derivatives:
+
+1.  ON BEHALF OF A COMMERCIAL ORGANIZATION OR IN CONNECTION WITH ANY
+    COMMERCIAL ACTIVITIES, INCLUDING RESEARCH ON BEHALF OF A COMMERCIAL
+    ORGANIZATION or sharing or using Output or Derivatives in a manner that
+    will grant a commercial organization any rights in Output or Derivatives, in
+    each case aside from indirectly via a scientific publication, open source
+    release or to support journalism.
+2.  IN CONNECTION WITH ANY AUTOMATED SYSTEM that predicts the binding or
+    interaction of the protein with ligands or peptides, including, but not
+    limited to, Glide or AutoDock.
+3.  TO TRAIN MACHINE LEARNING MODELS OR RELATED TECHNOLOGY FOR BIOMOLECULAR
+    STRUCTURE PREDICTION SIMILAR TO GOOGLE DEEPMIND'S
+    [ALPHAFOLD](https://deepmind.google/technologies/alphafold/) TECHNOLOGY.
+4.  WITHOUT PROVIDING CONSPICUOUS NOTICE THAT PUBLISHED OR DISTRIBUTED OUTPUT
+    OR DERIVATIVES ARE PROVIDED UNDER AND SUBJECT TO THESE TERMS AND OF ANY
+    MODIFICATIONS YOU MAKE TO OUTPUT.
+    1.  If you remove these Terms, or any notice of these Terms, from Output or
+        Derivatives, you must ensure further distribution is accompanied by a
+        "Legally Binding Terms of Use" text file that contains the following
+        notice: "This information is subject to AlphaFold Server Output Terms
+        of Use found at
+        [alphafoldserver.com/output-terms](https://alphafoldserver.com/output-terms)".
+    2.  If you provide additional or different terms and conditions for use,
+        reproduction or distribution of Output or Derivatives, you must include
+        this "Use restrictions" section of these Terms as an enforceable
+        provision and provide clear notice to subsequent users that Output and
+        Derivatives are subject to such use restrictions.
+5.  TO MISINFORM, MISREPRESENT OR MISLEAD, including:
+    1.  misrepresenting your relationship with Google - including by using
+        Google's trademarks, trade names, logos or suggesting endorsement by
+        Google without Google's permission to do so - nothing in these Terms
+        grants such permission;
+    2.  misrepresenting the origin of Output or Derivatives;
+    3.  distributing misleading claims of expertise or capability made
+        particularly in sensitive areas (e.g., health); or
+    4.  making decisions in domains that affect material or individual rights or
+        well-being (e.g., healthcare).
+6.  TO PERFORM OR FACILITATE DANGEROUS, ILLEGAL OR MALICIOUS ACTIVITIES,
+    including promoting or facilitating the sale of, or providing instructions
+    for synthesizing or accessing, illegal substances, goods or services.
+
+Output and Derivatives may be provided with ancillary information that belongs
+to us. You may use such ancillary information as allowed by these Terms. You
+agree that your right to use and share Output or Derivatives is subject to your
+compliance with these Terms. If you breach these Terms, Google reserves the
+right to request that you delete and cease use or sharing of Output or
+Derivatives in your possession or control. You agree to immediately comply with
+any such request.
+
+----------------------------------------------------------------------------
+END OF REPRODUCED SECTION
+----------------------------------------------------------------------------
