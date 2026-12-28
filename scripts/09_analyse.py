@@ -122,6 +122,25 @@ THE TWO MODES - READ THIS BEFORE RUNNING
   final    : the real labels.  This is the unblinding.  It appends the date
              to NOTES.md so there is a record of when it happened.
 
+Two safeguards, both enforced in code and neither a warning:
+
+  1. The modes write to DIFFERENT files, and neither can overwrite the
+     other's:
+        --mode shuffled -> results_metrics_shuffled.csv
+                           results_prevalence_shuffled.csv
+        --mode final    -> results_metrics.csv
+                           results_prevalence.csv
+     An --out-metrics / --out-prevalence override that points at the other
+     mode's file is refused before anything runs.
+
+  2. --mode final REFUSES TO RUN unless all 320 jobs have scores.  ColabFold
+     folds jobs in ascending order of length, so a partial set is the
+     shortest pairs and nothing else; unblinding on it gives a length-biased
+     answer that cannot be un-seen.  The check is made from job names and
+     iptm alone, before any label is read and before NOTES.md is touched.
+     --allow-partial overrides it deliberately, loudly, and the override is
+     written to NOTES.md.  --mode shuffled has no such requirement.
+
 Run `--self-test` to check the statistics against synthetic data where the
 right answer is known.  It needs no real data and no --mode.
 
@@ -142,9 +161,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 SCORES_CSV = ROOT / "data" / "final" / "scores_blind_colabfold.csv"
 JOB_MAP_CSV = ROOT / "data" / "final" / "job_map.csv"
-OUT_METRICS = ROOT / "data" / "final" / "results_metrics.csv"
-OUT_PREVALENCE = ROOT / "data" / "final" / "results_prevalence.csv"
 NOTES_MD = ROOT / "NOTES.md"
+
+# Each mode has its own pair of output files.  They never share a name, so a
+# run in one mode cannot overwrite the other's results.
+OUTPUTS = {
+    "final": (ROOT / "data" / "final" / "results_metrics.csv",
+              ROOT / "data" / "final" / "results_prevalence.csv"),
+    "shuffled": (ROOT / "data" / "final" / "results_metrics_shuffled.csv",
+                 ROOT / "data" / "final" / "results_prevalence_shuffled.csv"),
+}
 
 SEED = 20251228
 N_BOOT = 2000
@@ -792,11 +818,112 @@ def _short(p):
     return str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p)
 
 
+def resolve_outputs(mode, out_metrics, out_prevalence):
+    """
+    Pick this mode's output files, and refuse any override that points at the
+    OTHER mode's files.  Neither mode may overwrite the other's results, by
+    default or by flag.  Runs before anything is loaded.
+    """
+    default_m, default_p = OUTPUTS[mode]
+    other = "final" if mode == "shuffled" else "shuffled"
+    forbidden = {p.resolve() for p in OUTPUTS[other]}
+
+    m = Path(out_metrics) if out_metrics else default_m
+    p = Path(out_prevalence) if out_prevalence else default_p
+    for path in (m, p):
+        if path.resolve() in forbidden:
+            sys.exit(
+                f"REFUSING TO RUN: --mode {mode} was asked to write to\n"
+                f"    {path}\n"
+                f"which is a --mode {other} output file.  The two modes keep "
+                f"separate files so\nthat neither can overwrite the other.  "
+                f"Drop the override, or point it elsewhere.")
+    if m.resolve() == p.resolve():
+        sys.exit("REFUSING TO RUN: the metrics and prevalence outputs are "
+                 f"the same file ({m}).")
+    return m, p
+
+
+def require_complete(scores_path, map_path, source, allow_partial):
+    """
+    The gate on --mode final.  Returns the number of jobs still missing (0
+    unless --allow-partial was passed).
+
+    This reads job names from the map and iptm from the scores - NOT labels.
+    It is called before the unblinding banner, before the join, and before
+    NOTES.md is touched, so a refusal leaves no trace and reveals nothing.
+    """
+    if not Path(scores_path).exists():
+        sys.exit(f"REFUSING TO UNBLIND: no scores file at {scores_path}.")
+    if not Path(map_path).exists():
+        sys.exit(f"REFUSING TO UNBLIND: no job map at {map_path}.")
+
+    # usecols: the label and tier columns are never parsed here.
+    map_jobs = set(pd.read_csv(map_path, usecols=["job_name"])["job_name"])
+    scores = pd.read_csv(scores_path)
+    for col in ("job_name", "iptm"):
+        if col not in scores.columns:
+            sys.exit(f"REFUSING TO UNBLIND: {scores_path} has no '{col}' "
+                     "column.")
+    if source is not None and "source" in scores.columns:
+        scores = scores[scores["source"] == source]
+
+    if len(map_jobs) != N_JOBS_EXPECTED:
+        sys.exit(f"REFUSING TO UNBLIND: the job map has {len(map_jobs)} "
+                 f"distinct jobs, the design has {N_JOBS_EXPECTED}.  "
+                 "--allow-partial does not override this: the map itself is "
+                 "wrong.")
+
+    # "Has scores" = a row with a usable iptm, the one value every metric
+    # script requires.  A row that parsed to nothing does not count.
+    scored = set(scores.loc[scores["iptm"].notna(), "job_name"]) & map_jobs
+    missing = sorted(map_jobs - scored)
+
+    if not missing:
+        print(f"completeness gate: all {N_JOBS_EXPECTED} jobs have scores.")
+        return 0
+
+    n = len(missing)
+    if not allow_partial:
+        sys.exit(
+            "\n" + "=" * 78 + "\n"
+            f"REFUSING TO UNBLIND: {len(scored)} of {N_JOBS_EXPECTED} jobs "
+            f"have scores; {n} {'is' if n == 1 else 'are'} missing.\n"
+            + "=" * 78 + "\n"
+            "ColabFold folds jobs in ascending order of length, so the jobs "
+            "that have\nfinished are the SHORTEST ones, and nothing else.  "
+            "A partial set is length-\nbiased, and unblinding on it produces "
+            "an answer you cannot un-see.\n\n"
+            f"missing, e.g.: {', '.join(missing[:8])}"
+            f"{' ...' if n > 8 else ''}\n\n"
+            "No label was read, no output was written, and NOTES.md was not "
+            "touched.\n"
+            "Wait for the remaining jobs, or - only if you really mean it - "
+            "pass\n--allow-partial.  (--mode shuffled needs neither.)")
+
+    print()
+    print("!" * 78)
+    print(f"!  --allow-partial: UNBLINDING ON {len(scored)} OF "
+          f"{N_JOBS_EXPECTED} JOBS ({n} missing)".ljust(77) + "!")
+    print("!  The scored set is the shortest pairs only.  Every number below "
+          "is".ljust(77) + "!")
+    print("!  length-biased and describes short complexes, not the benchmark."
+          .ljust(77) + "!")
+    print("!  The override is being recorded in NOTES.md.".ljust(77) + "!")
+    print("!" * 78)
+    return n
+
+
 def record_unblinding(scores_path, map_path, n_scored, n_map,
-                      notes_path=NOTES_MD):
+                      notes_path=NOTES_MD, partial=False):
     """Append the unblinding date to NOTES.md.  Called once, in final mode."""
     notes_path = Path(notes_path)
     stamp = date.today().isoformat()
+    caveat = (
+        f"  **PARTIAL UNBLINDING: --allow-partial was passed with "
+        f"{n_map - n_scored} job(s) still missing.**  ColabFold folds in "
+        f"ascending length, so the scored set is length-biased.\n"
+        if partial else "")
     entry = (
         f"\n## Unblinding\n\n"
         f"- {stamp} — ran `scripts/09_analyse.py --mode final` against "
@@ -804,6 +931,7 @@ def record_unblinding(scores_path, map_path, n_scored, n_map,
         f"  {n_scored} of {n_map} jobs had scores at that point "
         f"({100.0 * n_scored / n_map:.1f}%).  Labels from "
         f"`{_short(map_path)}` were joined for the first time.\n"
+        f"{caveat}"
     )
     with open(notes_path, "a", encoding="utf-8") as fh:
         fh.write(entry)
@@ -813,23 +941,11 @@ def record_unblinding(scores_path, map_path, n_scored, n_map,
 
 
 def write_csv(frame, path, mode, what):
+    # Cross-mode overwriting is impossible by construction: resolve_outputs()
+    # has already refused any path belonging to the other mode, so there is
+    # nothing to warn about here.  A re-run in the SAME mode replaces its own
+    # earlier results, which is the intent.
     path = Path(path)
-    if path.exists():
-        try:
-            old = pd.read_csv(path)
-            old_modes = set(old["mode"].dropna().unique()) \
-                if "mode" in old.columns else set()
-        except Exception:
-            old_modes = set()
-        if "final" in old_modes and mode == "shuffled":
-            print()
-            print("*" * 78)
-            print(f"WARNING: {path.name} currently holds mode='final' "
-                  "results and is about")
-            print("         to be overwritten with shuffled ones.  Re-run "
-                  "with --mode final")
-            print("         to regenerate them (nothing upstream is lost).")
-            print("*" * 78)
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(path, index=False)
     print(f"wrote {path}  ({len(frame)} rows, {what}, mode='{mode}')")
@@ -977,8 +1093,22 @@ def main():
     ap.add_argument("--notes", default=str(NOTES_MD),
                     help=f"where --mode final records the unblinding date "
                          f"(default {NOTES_MD})")
-    ap.add_argument("--out-metrics", default=str(OUT_METRICS))
-    ap.add_argument("--out-prevalence", default=str(OUT_PREVALENCE))
+    ap.add_argument("--allow-partial", action="store_true",
+                    help="--mode final only: unblind even though some of the "
+                         "320 jobs have no scores.  Off by default and "
+                         "deliberately inconvenient: ColabFold folds in "
+                         "ascending length, so a partial set is "
+                         "length-biased.  Recorded in NOTES.md.")
+    ap.add_argument("--out-metrics", default=None,
+                    help="override; default is results_metrics.csv "
+                         "(final) or results_metrics_shuffled.csv "
+                         "(shuffled).  Pointing at the other mode's file is "
+                         "refused.")
+    ap.add_argument("--out-prevalence", default=None,
+                    help="override; default is results_prevalence.csv "
+                         "(final) or results_prevalence_shuffled.csv "
+                         "(shuffled).  Pointing at the other mode's file is "
+                         "refused.")
     ap.add_argument("--n-boot", type=int, default=N_BOOT,
                     help=argparse.SUPPRESS)
     ap.add_argument("--self-test", action="store_true",
@@ -996,6 +1126,19 @@ def main():
 
     N_BOOT = args.n_boot
 
+    # Both safeguards run before the banner, before any file is loaded for
+    # analysis and before NOTES.md is touched, so a refusal leaves no trace.
+    out_metrics, out_prevalence = resolve_outputs(
+        args.mode, args.out_metrics, args.out_prevalence)
+
+    n_missing = 0
+    if args.mode == "final":
+        n_missing = require_complete(args.scores, args.job_map, args.source,
+                                     args.allow_partial)
+    elif args.allow_partial:
+        print("note: --allow-partial has no effect in --mode shuffled, "
+              "which never required a complete set.")
+
     if args.mode == "shuffled":
         banner_shuffled()
     else:
@@ -1008,7 +1151,7 @@ def main():
     if args.mode == "final":
         record_unblinding(args.scores, args.job_map, len(df),
                           len(pd.read_csv(args.job_map)),
-                          notes_path=args.notes)
+                          notes_path=args.notes, partial=n_missing > 0)
 
     usable = build_score_columns(df)
     res = run_metrics(df, usable, args.mode)
@@ -1017,9 +1160,9 @@ def main():
     msa_confound(df, args.mode)
 
     head("OUTPUT FILES")
-    write_csv(res, args.out_metrics, args.mode,
+    write_csv(res, out_metrics, args.mode,
               "one row per metric x comparison")
-    write_csv(prev, args.out_prevalence, args.mode,
+    write_csv(prev, out_prevalence, args.mode,
               "one row per metric x prevalence")
 
     if args.mode == "shuffled":
