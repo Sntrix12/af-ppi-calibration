@@ -227,3 +227,16 @@ data/interim/
 *.pdb
 *.cif
 .venv/
+
+# --- benchmark blinding: files that carry ground-truth labels stay local ---
+# job_map.csv is the key (job_name -> label, tier). pairs.csv and
+# fold_queue.csv hold label/tier beside the full sequences, so committing them
+# next to colab_fasta/ would let anyone rebuild the key by sequence match.
+data/final/job_map.csv
+data/final/pairs.csv
+data/final/fold_queue.csv
+# 5-job smoke-test folder, not part of the benchmark
+data/final/colab_fasta_test5/
+
+# macOS
+.DS_Store

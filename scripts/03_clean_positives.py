@@ -81,6 +81,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW_CSV = ROOT / "data" / "interim" / "positives_raw.csv"
+DEDUP_CSV = ROOT / "data" / "interim" / "positives_dedup.csv"
 FINAL_CSV = ROOT / "data" / "final" / "positives.csv"
 FIG_PNG = ROOT / "figures" / "fig1_positive_set.png"
 
@@ -283,6 +284,14 @@ def step_d(df):
         print("!! now skewed towards unclustered rows, which Step C0 shows are")
         print("!! not a random slice. Redundancy among them is NOT removed.")
         print("!" * 70)
+
+    # The whole de-duplicated set, kept for script 04 (the negative set draws
+    # its chains from here). The 160-pair sample below is a subset of this.
+    cols = [c for c in kept.columns
+            if c not in ("true_len_a", "true_len_b", "no_cluster", "cluster_pair")]
+    DEDUP_CSV.parent.mkdir(parents=True, exist_ok=True)
+    kept[cols].to_csv(DEDUP_CSV, index=False)
+    print(f"wrote {DEDUP_CSV} ({len(kept)} rows)")
     return kept
 
 
