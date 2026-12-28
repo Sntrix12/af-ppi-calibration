@@ -1,0 +1,60 @@
+{
+  "query": {
+    "type": "group",
+    "logical_operator": "and",
+    "nodes": [
+      {
+        "type": "group",
+        "logical_operator": "and",
+        "nodes": [
+          {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+              "attribute": "rcsb_accession_info.initial_release_date",
+              "operator": "greater",
+              "negation": false,
+              "value": "2021-09-30"
+            }
+          },
+          {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+              "attribute": "rcsb_entry_info.diffrn_resolution_high.value",
+              "operator": "less_or_equal",
+              "negation": false,
+              "value": 3.5
+            }
+          },
+          {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+              "attribute": "rcsb_entry_info.polymer_entity_count_protein",
+              "operator": "equals",
+              "negation": false,
+              "value": 2
+            }
+          },
+          {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+              "attribute": "entity_poly.rcsb_sample_sequence_length",
+              "operator": "less_or_equal",
+              "negation": false,
+              "value": 350
+            }
+          }
+        ]
+      }
+    ],
+    "label": "text"
+  },
+  "return_type": "entry",
+  "request_options": {
+    "return_counts": true,
+    "results_content_type": ["experimental"]
+  }
+}
