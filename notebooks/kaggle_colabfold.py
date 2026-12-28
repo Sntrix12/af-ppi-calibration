@@ -34,11 +34,39 @@ WHAT IT DOES
     empty cache, so this happens once per session).
  3. Copies every FASTA out of the read-only input dataset into one flat
     directory, because ColabFold's get_queries() wants a single directory.
- 4. Seeds the result directory with the "already done" markers from previous
-    sessions, so ColabFold skips those jobs.
+ 4. Marks the jobs listed in done_so_far.csv as already done, so ColabFold skips
+    them (see SKIP LIST below).
  5. Runs the folds with the same settings as the Colab run.
- 6. Packs the files the harvester needs into one zip, small enough to download
-    and re-upload as the next session's skip list.
+ 6. Packs the files the harvester needs into one zip, and writes the next
+    session's done_so_far.csv.
+
+SKIP LIST
+---------
+The skip list is a CSV in the input dataset:
+
+    /kaggle/input/af-ppi-fastas/done_so_far.csv
+
+with one column, job_name, holding the jobs that have already produced scores.
+For each row this script touches <result_dir>/<job_name>.done.txt, which is the
+marker ColabFold's run() already tests for.  It checks that marker BEFORE it
+prints the "Query N/M" line, so a skipped job prints
+"Skipping <jobname> (already done)" instead.
+
+It is a CSV of SCORED jobs rather than a copy of the previous session's
+done-markers because the two are not the same set.  Four jobs in the Drive run
+have a .done.txt but no scores JSON: ColabFold touched the marker, but the usable
+output is not there.  Copying markers forward would skip those four permanently
+and silently, leaving the arm four jobs short with nothing in the log to say so.
+The CSV lists only jobs that really produced scores, so those four return to the
+queue and get refolded.
+
+The script refuses to read the CSV at all if it has a label or tier column.  A
+skip list has no reason to carry ground truth, and a column that should not be
+there means the file was built by the wrong code path.
+
+For the same reason, the CSV this script writes at the end is built from jobs
+that have a rank_001 scores JSON, not from jobs that have a done-marker, and it
+reports any job that has the marker without the scores.
 
 THE PIN
 -------
@@ -114,8 +142,9 @@ Verified against ColabFold v1.6.3 source, not from memory:
   batch/AlphaFold2_batch.ipynb -- the install cell and the run() call
 """
 
+import csv
+import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -149,11 +178,18 @@ WORK = Path("/kaggle/working")
 STAGED_FASTA_DIR = WORK / "fasta_all"      # one flat directory for get_queries()
 RESULT_DIR = WORK / "results"              # ColabFold's result_dir
 PACK_PATH = WORK / "colabfold_carryover.zip"
-MANIFEST_PATH = WORK / "done_manifest.txt"
+MANIFEST_PATH = WORK / "done_so_far.csv"
 
-# Any attached dataset whose name contains one of these is treated as a previous
-# session's results, and its done-markers seed the skip list.
-PRIOR_RESULT_HINTS = ("result", "carryover", "carry-over", "done")
+# The skip list.  A CSV listing the jobs that have already produced scores, in a
+# column named job_name.  See SKIP LIST in the header for why it is a CSV of
+# scored jobs rather than a copy of the previous session's done-markers.
+DONE_CSV = INPUT_ROOT / "done_so_far.csv"
+DONE_CSV_NAME = "done_so_far.csv"
+JOB_COLUMN = "job_name"
+
+# A skip list has no business carrying ground truth.  If either of these turns up
+# as a column, the script stops rather than reading the file.
+FORBIDDEN_COLUMNS = ("label", "tier")
 
 N_JOBS_EXPECTED = 320
 
@@ -390,55 +426,149 @@ def stage_fastas():
         say("  short input set means the arm cannot be completed from this dataset.")
         say("  Upload the missing files before relying on the numbering.")
 
-    return len(found)
+    return set(seen)
 
 
-def seed_skip_list():
-    """Copy previous sessions' done-markers into the result directory.
+def find_done_csv():
+    """Locate the skip-list CSV, or return None if there isn't one."""
+    if DONE_CSV.is_file():
+        return DONE_CSV
+    # Kaggle unpacks a zip to whatever folder structure it contained, so the CSV
+    # may have landed a level down next to the FASTAs.
+    loose = sorted(INPUT_ROOT.rglob(DONE_CSV_NAME))
+    if loose:
+        say(f"note             : {DONE_CSV} not found; using {loose[0]}")
+        return loose[0]
+    return None
 
-    This is the whole carry-over mechanism.  ColabFold's run() skips a job when
-    result_dir/<jobname>.done.txt exists (or <jobname>.result.zip when the run
-    was zipped), and it checks that BEFORE it prints the "Query N/M" line, so a
-    skipped job prints "Skipping <jobname> (already done)" instead.
+
+def read_done_csv(path):
+    """Read the job names out of the skip-list CSV.
+
+    Refuses outright if the file carries a label or tier column.  The skip list
+    says which jobs to leave alone; it has no reason to know which pairs are real
+    interactions, and letting one carry that into the prediction step is exactly
+    the unblinding this benchmark is built to prevent.
+    """
+    reader = csv.reader(io.StringIO(read_text(path)))
+    try:
+        header = next(reader)
+    except StopIteration:
+        sys.exit(f"FATAL: {path} is empty -- not even a header row.")
+
+    # column name, lowercased and stripped -> its position
+    normalised = {(f or "").strip().lower(): i for i, f in enumerate(header)}
+
+    found_forbidden = [header[normalised[c]] for c in FORBIDDEN_COLUMNS
+                       if c in normalised]
+    if found_forbidden:
+        sys.exit(
+            f"FATAL: {path} has a {', '.join(repr(c) for c in found_forbidden)} "
+            "column.\n"
+            "  That is ground truth, and this script runs blind: the labels are "
+            "joined once,\n"
+            "  later, in scripts/09_analyse.py.  Rebuild the skip list with "
+            f"nothing but a {JOB_COLUMN} column and upload it again.\n"
+            "  Refusing to read it rather than ignoring the column, because a "
+            "column that\n"
+            "  should not exist means the file was built by the wrong code path."
+        )
+
+    if JOB_COLUMN not in normalised:
+        sys.exit(
+            f"FATAL: {path} has no {JOB_COLUMN!r} column.\n"
+            f"  Columns found: {header}\n"
+            f"  The skip list needs one column, {JOB_COLUMN}, holding the job "
+            "names that already have scores."
+        )
+
+    idx = normalised[JOB_COLUMN]
+    names, blank = [], 0
+    for row in reader:
+        value = row[idx].strip() if idx < len(row) else ""
+        if value:
+            names.append(value)
+        else:
+            blank += 1
+    if blank:
+        say(f"note             : {blank} row(s) had an empty {JOB_COLUMN}, ignored")
+    return names
+
+
+def seed_skip_list(staged):
+    """Mark the jobs listed in the skip-list CSV as already done.
+
+    ColabFold's run() skips a job when result_dir/<jobname>.done.txt exists, and
+    it checks that BEFORE it prints the "Query N/M" line, so a skipped job prints
+    "Skipping <jobname> (already done)" instead.  This function creates those
+    markers from the CSV.
+
+    It reads a CSV of scored jobs rather than copying the previous session's
+    done-markers because the two are not the same set.  In the Drive run, four
+    jobs have a .done.txt but no scores JSON: ColabFold touched the marker, but
+    the usable output is not there.  Copying markers would skip those four
+    permanently and silently, leaving the arm four jobs short with nothing in the
+    log to say so.  The CSV lists only jobs that actually produced scores, so
+    those four come back into the queue and get refolded.
     """
     banner("SKIP LIST")
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
-    already = {p.name for p in RESULT_DIR.glob("*.done.txt")}
-    already |= {p.name for p in RESULT_DIR.glob("*.result.zip")}
-    say(f"in {RESULT_DIR}: {len(already)} marker(s) from this session")
+    from_session = sorted(
+        {p.name[: -len(".done.txt")] for p in RESULT_DIR.glob("*.done.txt")}
+        | {p.name[: -len(".result.zip")] for p in RESULT_DIR.glob("*.result.zip")}
+    )
+    say(f"markers already in {RESULT_DIR}: {len(from_session)} (this session's own work)")
 
-    prior_dirs = []
-    kaggle_input = Path("/kaggle/input")
-    if kaggle_input.exists():
-        for d in sorted(kaggle_input.iterdir()):
-            if not d.is_dir() or d == INPUT_ROOT:
-                continue
-            if any(h in d.name.lower() for h in PRIOR_RESULT_HINTS):
-                prior_dirs.append(d)
+    path = find_done_csv()
+    if path is None:
+        say(f"skip list        : no {DONE_CSV_NAME} in the input dataset")
+        say(f"  Expected at {DONE_CSV}.")
+        say("  Treating every job as outstanding.  That is correct for the first")
+        say("  session; for a later one it means the whole arm will be refolded,")
+        say("  so stop now and upload the CSV if that is not what you want.")
+        return sorted(set(from_session))
 
-    copied = 0
-    for d in prior_dirs:
-        markers = list(d.rglob("*.done.txt")) + list(d.rglob("*.result.zip"))
-        say(f"prior dataset    : {d.name} -> {len(markers)} marker(s)")
-        for m in markers:
-            dst = RESULT_DIR / m.name
-            if not dst.exists():
-                # A done-marker is an empty touch-file; its name is the signal.
-                dst.write_bytes(b"")
-                copied += 1
-    if not prior_dirs:
-        say("prior dataset    : none attached")
-        say("  (If a previous session produced results, attach its carry-over zip")
-        say("   as a dataset whose name contains 'results' so they are skipped.)")
+    names = read_done_csv(path)
+    say(f"skip list        : {path}")
+    say(f"rows             : {len(names)} job name(s)")
 
-    say(f"seeded           : {copied} marker(s) copied in")
+    unique = sorted(set(names))
+    if len(unique) != len(names):
+        say(f"note             : {len(names) - len(unique)} duplicate row(s) collapsed")
+
+    unknown = [n for n in unique if n not in staged]
+    known = [n for n in unique if n in staged]
+    if unknown:
+        say(f"WARNING          : {len(unknown)} job name(s) in the CSV have no FASTA "
+            "in the input dataset")
+        for n in unknown[:5]:
+            say(f"                   {n}")
+        if len(unknown) > 5:
+            say(f"                   ... and {len(unknown) - 5} more")
+        say("                   Not marked: a marker for a job ColabFold never "
+            "sees does nothing.")
+
+    marked, existing = 0, 0
+    for n in known:
+        dst = RESULT_DIR / f"{n}.done.txt"
+        if dst.exists():
+            existing += 1
+        else:
+            # A done-marker is an empty touch-file; its name is the whole signal.
+            dst.touch()
+            marked += 1
+
+    say("")
+    say(f"MARKED AS DONE   : {marked} job(s) newly marked from {DONE_CSV_NAME}")
+    if existing:
+        say(f"                   ({existing} already had a marker in this session)")
 
     done = sorted(
         {p.name[: -len(".done.txt")] for p in RESULT_DIR.glob("*.done.txt")}
         | {p.name[: -len(".result.zip")] for p in RESULT_DIR.glob("*.result.zip")}
     )
-    say(f"will skip        : {len(done)} job(s)")
+    say(f"will skip        : {len(done)} job(s) in total")
     return done
 
 
@@ -540,18 +670,46 @@ def fold():
 
 
 def pack():
-    """Write the carry-over zip and the manifest.
+    """Write the next session's skip list and the carry-over zip.
 
-    The zip holds what the next session needs (the done-markers) and what the
-    harvester needs (the rank_001 scores JSON and PDB, the log and the config),
-    and leaves out the plots, the MSAs and the lower-ranked models, which are
-    large and unused.
+    The skip list is built from jobs that have a rank_001 scores JSON, NOT from
+    jobs that have a done-marker.  Those two sets can differ -- a job can end up
+    with a marker and no scores -- and a skip list built from markers would carry
+    that gap forward into the next session, which is the failure this CSV
+    mechanism exists to avoid.  Any job marked but unscored is reported here and
+    left out of the CSV, so the next session refolds it.
+
+    The zip also holds what the harvester needs (the rank_001 scores JSON and
+    PDB, the log and the config), and leaves out the plots, the MSAs and the
+    lower-ranked models, which are large and unused.
     """
     banner("PACK")
 
-    done = sorted(p.name[: -len(".done.txt")] for p in RESULT_DIR.glob("*.done.txt"))
-    MANIFEST_PATH.write_text("\n".join(done) + ("\n" if done else ""))
-    say(f"manifest         : {MANIFEST_PATH} ({len(done)} job(s) done)")
+    scores_re = re.compile(r"^(?P<job>.+?)_scores_rank_001_.*\.json$")
+    scored = sorted(
+        {m.group("job") for m in
+         (scores_re.match(p.name) for p in RESULT_DIR.glob("*.json")) if m}
+    )
+    marked = sorted(p.name[: -len(".done.txt")] for p in RESULT_DIR.glob("*.done.txt"))
+
+    with open(MANIFEST_PATH, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow([JOB_COLUMN])
+        for job in scored:
+            w.writerow([job])
+    say(f"skip list        : {MANIFEST_PATH} ({len(scored)} scored job(s))")
+
+    gap = sorted(set(marked) - set(scored))
+    if gap:
+        say("")
+        say(f"NOTE             : {len(gap)} job(s) have a done-marker but no "
+            "rank_001 scores JSON:")
+        for job in gap[:10]:
+            say(f"                   {job}")
+        if len(gap) > 10:
+            say(f"                   ... and {len(gap) - 10} more")
+        say("                   Left OUT of the skip list, so the next session "
+            "refolds them.")
 
     keep = re.compile(
         r"(\.done\.txt$)|(_scores_rank_001_.*\.json$)|(_unrelaxed_rank_001_.*\.pdb$)"
@@ -565,7 +723,7 @@ def pack():
     with zipfile.ZipFile(PACK_PATH, "w", zipfile.ZIP_DEFLATED) as z:
         for p in wanted:
             z.write(p, arcname=p.relative_to(RESULT_DIR).as_posix())
-        z.write(MANIFEST_PATH, arcname="done_manifest.txt")
+        z.write(MANIFEST_PATH, arcname=DONE_CSV_NAME)
 
     size_mb = PACK_PATH.stat().st_size / 1e6
     say(f"carry-over zip   : {PACK_PATH} ({len(wanted)} files, {size_mb:.1f} MB)")
@@ -579,17 +737,19 @@ def pack():
         except Exception as e:
             say(f"could not parse config.json: {e}")
 
-    remaining = N_JOBS_EXPECTED - len(done)
+    remaining = N_JOBS_EXPECTED - len(scored)
     say("")
     if remaining > 0:
-        say(f"{len(done)}/{N_JOBS_EXPECTED} done, {remaining} to go.")
+        say(f"{len(scored)}/{N_JOBS_EXPECTED} scored, {remaining} to go.")
         say("Before the session ends:")
         say("  1. Save Version (so /kaggle/working survives), or download")
         say(f"     {PACK_PATH.name} from the Output panel.")
-        say("  2. Next session, attach that zip as a dataset whose name contains")
-        say("     'results'.  This script will then skip these jobs.")
+        say(f"  2. Put the {DONE_CSV_NAME} from that zip into the "
+            f"{INPUT_ROOT.name} dataset")
+        say("     (Edit the dataset -> upload a new version). This script reads")
+        say("     it next session and skips those jobs.")
     else:
-        say(f"All {N_JOBS_EXPECTED} jobs have done-markers. The ColabFold arm is complete.")
+        say(f"All {N_JOBS_EXPECTED} jobs have scores. The ColabFold arm is complete.")
         say("Download the results, then harvest with:")
         say("    python3 scripts/08_harvest_colabfold.py")
 
@@ -602,8 +762,8 @@ def main():
     preflight()
     install_colabfold()
     download_params()
-    stage_fastas()
-    done = seed_skip_list()
+    staged = stage_fastas()
+    done = seed_skip_list(staged)
     report_plan(done)
     fold()
     pack()
