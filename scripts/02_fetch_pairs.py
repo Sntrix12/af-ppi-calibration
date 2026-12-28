@@ -55,6 +55,11 @@
 #   - Entities are ordered by entity ID, so "a" is the lower-numbered entity.
 #     This order is arbitrary; it carries no meaning about which is the
 #     receptor or ligand.
+#   - cluster_30_a / cluster_30_b hold RCSB's group_id for the entity's
+#     sequence-identity cluster at 30% identity (e.g. "114_30"). Entities in
+#     the same cluster are similar proteins. Blank means RCSB has not
+#     clustered that entity; this is not a failure, and the number of rows with
+#     a blank is printed at the end.
 #   - If an entity has several source organisms, they are joined with "; ".
 #     If RCSB lists none, the cell is left blank (that is not a failure).
 #
@@ -90,6 +95,7 @@ COLUMNS = [
     "pdb_id", "release_date", "resolution",
     "seq_a", "len_a", "name_a", "organism_a",
     "seq_b", "len_b", "name_b", "organism_b",
+    "cluster_30_a", "cluster_30_b",
 ]
 
 # Every field below was checked against the live schema via GraphQL
@@ -111,6 +117,11 @@ query ($ids: [String!]!) {
       }
       rcsb_polymer_entity { pdbx_description }
       rcsb_entity_source_organism { scientific_name }
+      rcsb_polymer_entity_group_membership {
+        group_id
+        aggregation_method
+        similarity_cutoff
+      }
     }
   }
 }
@@ -212,6 +223,16 @@ def parse_entry(e):
         row[f"len_{tag}"] = length
         row[f"name_{tag}"] = name
         row[f"organism_{tag}"] = "; ".join(dict.fromkeys(o for o in orgs if o))
+        # Sequence-identity cluster at 30%: the group_id looks like "114_30".
+        # Blank if RCSB has not clustered this entity (not a failure).
+        groups = [g["group_id"]
+                  for g in (ent.get("rcsb_polymer_entity_group_membership") or [])
+                  if g.get("aggregation_method") == "sequence_identity"
+                  and g.get("similarity_cutoff") == 30]
+        if len(groups) > 1:
+            raise ValueError(f"entity {ent['rcsb_id']}: {len(groups)} "
+                             f"30% sequence_identity groups")
+        row[f"cluster_30_{tag}"] = groups[0] if groups else ""
     return row
 
 
@@ -279,6 +300,12 @@ def main():
     total_rows = len(pd.read_csv(RAW_CSV, usecols=["pdb_id"])) if RAW_CSV.exists() else 0
     print(f"\nDone. This run: {n_ok} written, {n_fail} FAILED. "
           f"positives_raw.csv now has {total_rows} rows (of {len(ids)} IDs).")
+    if RAW_CSV.exists():
+        raw = pd.read_csv(RAW_CSV, usecols=["cluster_30_a", "cluster_30_b"])
+        print(f"Rows with a blank cluster ID: "
+              f"{int(raw.isna().any(axis=1).sum())} "
+              f"(a: {int(raw.cluster_30_a.isna().sum())}, "
+              f"b: {int(raw.cluster_30_b.isna().sum())})")
     if n_fail:
         print(f"See {FAIL_CSV} for reasons.")
 
