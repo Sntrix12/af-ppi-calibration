@@ -34,3 +34,23 @@ Final pool: 1,021 pairs. 17.8% antibody/Ig-fold. Median chain 158 aa
 2026-12-23. 35.8% Homo sapiens, 357 distinct organisms.
 
 Decisions: X-ray only (see DESIGN.md). Antibody cap 15%. Seed 20251228.
+
+## 2026-12-28: blinding exposure, and what was done about it
+
+On 2026-12-28 the 320 anonymised FASTAs (data/final/colab_fasta/job_0001.fasta
+to job_0320.fasta) were pushed to the public GitHub repo, which already
+contained data/final/positives.csv. Because positives.csv lists the 160
+positive sequences, anyone holding both could match sequences and derive which
+jobs are positives, so the job-to-label mapping was derivable from the public
+repo by sequence matching.
+
+The FASTAs were removed from the entire git history the same day, with
+git-filter-repo, and the rewritten history was force-pushed to origin/main.
+The files remain on disk and the folder is now in .gitignore. No
+label-carrying file (job_map.csv, pairs.csv, fold_queue.csv) was ever
+committed to any commit on any branch.
+
+The pre-rewrite commit no longer exists on main but GitHub still serves it by
+its old hash, and I chose not to request a GitHub Support purge, because that
+commit is not discoverable from the repo and no label-carrying file was ever
+in it.
