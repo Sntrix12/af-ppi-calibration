@@ -54,3 +54,32 @@ The pre-rewrite commit no longer exists on main but GitHub still serves it by
 its old hash, and I chose not to request a GitHub Support purge, because that
 commit is not discoverable from the repo and no label-carrying file was ever
 in it.
+
+## 2026-12-28 — X-ray restriction made explicit
+
+The positives query filtered on rcsb_entry_info.diffrn_resolution_high.value
+<= 3.5 A, which RCSB populates only for diffraction experiments. That silently
+excluded every cryo-EM and NMR entry. Added an explicit
+exptl.method = X-RAY DIFFRACTION condition to scripts/query_positives.json so
+the restriction is stated rather than incidental.
+
+Counts, both verified against the live search API:
+
+- 6,530 — baseline, the query as it stood before, without the method condition
+- 6,529 — with exptl.method = X-RAY DIFFRACTION added
+
+The one entry removed is 7QAC, polycrystalline cubic human insulin, whose only
+method is POWDER DIFFRACTION; it passed the resolution filter at 2.29 A. That
+single entry is the evidence that the accidental filter was not identical to
+the deliberate one.
+
+Used exptl.method rather than rcsb_entry_info.experimental_method (which gives
+6,527). The latter keeps the powder-diffraction entry and discards 8EYP, 8W6X
+and 9HH6 — real X-ray structures that also had a neutron or scattering
+experiment, filed under "Multiple methods" — which is backwards on both counts.
+
+None of the four differing entries reached the final 160, so nothing
+downstream was rebuilt. 7QAC was dropped before the cluster dedup; of the
+joint-method structures only 9HH6 reached the 1,021-pair pool and was not
+sampled. See DESIGN.md, "Positive set: X-ray structures only".
+
