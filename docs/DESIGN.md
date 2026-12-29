@@ -330,20 +330,46 @@ values (see "Cross-arm comparability" for how they are stored and why the
 mean was chosen). Two consequences:
 
 - **A result on `ipsae` or `pdockq2` is a result on a summary of two
-  disagreeing measurements, not on a single quantity.** How far apart the
-  directions actually are has not yet been measured on the real harvest. The
-  harvester prints the median, 90th percentile and maximum of
-  `|A-B − B-A|`, plus its correlation with the chain-length ratio, at the end
-  of every run; those figures belong beside any `ipsae` or `pdockq2` result.
-  The effect of the choice of summary on AUROC is likewise not established
-  here. Because both raw directions are stored, it can be checked by
-  recomputing with max, min or either direction alone, without re-folding.
-- **A figure taken from ColabFold's `log.txt` may be a different quantity
-  from the same-named column in the CSV.** The log prints one number per
-  metric, and it is not necessarily the mean. The harvester works out which
-  one the log is quoting (`ab`, `ba`, `mean`, `max` or `min`) and prints the
-  answer, so a figure from the log and a figure from the CSV are not silently
-  different quantities.
+  disagreeing measurements, not on a single quantity, and for `ipsae` the
+  disagreement has a long tail.** Measured on the 196 ColabFold jobs of
+  Kaggle session 1, `|A-B − B-A|` for `ipsae` has a 90th percentile of
+  0.155 and a maximum of 0.390, and **31 of the 196 pairs disagree by more
+  than 0.10**. The median is deliberately not quoted: it is 0.007, which
+  would describe a benchmark in which the two directions agree, and the
+  pairs that matter are in the tail. For `pdockq2` the directions agree far
+  better (90th percentile 0.050, maximum 0.228, 6 of 196 above 0.10). Because
+  both raw directions are stored, the effect of the choice of summary on
+  AUROC can be checked by recomputing with max, min or either direction
+  alone, without re-folding; that check has not been done.
+
+  **The disagreement does track chain-length asymmetry, and an earlier
+  figure that said it did not was wrong.** The correlation between
+  `|A-B − B-A|` for `ipsae` and the chain-length ratio (longer chain over
+  shorter) is **+0.290 on the 196 Kaggle jobs**, so the more lopsided the
+  pair, the more the two directions disagree. An earlier read of this
+  correlation, **+0.088, came from the first 84 jobs (the Drive/Colab run),
+  and those 84 are an unrepresentative subset**: their median total length
+  is 209 residues against 368 for the 196 Kaggle jobs, so they skew short,
+  and a correlation with a length ratio measured on a short-skewed sample is
+  not the correlation of the benchmark. The null therefore cannot be read as
+  a property of the metric. The 196 are not
+  representative either: they span 251 to 474 residues, and the 40 jobs still
+  to fold are all at least 476. (For `pdockq2` the same correlation is +0.054
+  on the 196 jobs, which is weak.) The figure to quote is the one from the
+  larger sample, and it will move again until all 320 are in; the 84-job figure should not be
+  quoted at all.
+
+- **A figure taken from ColabFold's `log.txt` is a different quantity from
+  the same-named column in the CSV.** The log prints one number per metric,
+  and it is the **maximum of the two directions**, not the mean. The
+  harvester's cross-check against the scores JSON found the log quoting the
+  maximum on **196 of 196** jobs (Kaggle session 1). The stored column is the
+  **mean**. The two differ by half the directional gap, so a value read off
+  the log can sit up to about 0.195 above the stored `ipsae` for the worst
+  pair, and by more than 0.05 for any pair in the 31 whose directions
+  disagree by over 0.10. A figure from the log and a figure from the CSV must
+  not be compared, and nothing in this benchmark's analysis should be read
+  from the log.
 
 Only the ColabFold arm has these metrics at all (the AlphaFold Server arm
 leaves all six columns empty), so any result on them comes from one predictor.
