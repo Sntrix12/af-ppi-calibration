@@ -72,6 +72,61 @@
 #   per-residue chain assignment -- never by halving the sequence. The a3m's
 #   "#len_a,len_b" header is used only as a cross-check.
 #
+# msa_depth_paired IS DERIVED FROM HEADER STRUCTURE, NOT READ FROM A FIELD.
+#   This is the one column in this script that is inferred rather than read,
+#   so the rule is written out in full here.
+#
+#   ColabFold writes ONE a3m per job, not a paired file and an unpaired file,
+#   so there is no paired-MSA file to count the way script 07 counts AF3's.
+#   But that single file is not an undifferentiated merge. Read in ColabFold
+#   v1.6.3 (github.com/sokrypton/ColabFold at tag v1.6.3):
+#
+#     colabfold/input.py, msa_to_str() calls pair_msa(), which returns
+#         pair_sequences(paired_msa, ...) + "\n" + pad_sequences(unpaired, ...)
+#     -- so every PAIRED row precedes every UNPAIRED row -- and
+#     pair_sequences() builds a paired row's header by appending each later
+#     chain's header onto the first with the leading ">" replaced by a tab:
+#         if n != 0: line = line.replace(">", "\t", 1)
+#     batch.py then writes that string to result_dir/<jobname>.a3m.
+#
+#   So in the file on disk, a PAIRED row's header names a hit for BOTH chains
+#   and an UNPAIRED row's header names one:
+#
+#     >UniRef100_P42196  203 1.000 ... <TAB>UniRef100_UPI00006C21E4  104 ...
+#     >UniRef100_A0A8H5WP08  203 0.263 ...
+#
+#   THE COUNT: split the header on tabs and count the fields that are NOT
+#   numeric. MMseqs2 writes only numbers after an accession, so the number of
+#   non-numeric fields is the number of sub-headers. Two or more means paired.
+#   msa_depth_paired is the number of such rows.
+#
+#   WHAT IS EXCLUDED: ColabFold's own query-marker rows, whose headers are
+#   numeric only (">101", ">101<TAB>102") -- typically five per file, one per
+#   block, because each chain contributes a uniref and an env block. msa_depth
+#   counts every ">" line INCLUDING those, so the two columns are not on
+#   exactly the same basis; they differ by that handful of rows. Said here
+#   rather than quietly reconciled.
+#
+#   SAFEGUARD: since the source puts every paired row before every unpaired
+#   one, the count is only trusted when the rows it found are contiguous from
+#   the top. If a one-hit header appears before the last two-hit header, the
+#   rule has misfired on that file and msa_depth_paired is left EMPTY with a
+#   note, rather than written wrong. No file among the 196 Kaggle jobs fails
+#   this check.
+#
+#   A HOMODIMER WOULD READ AS ZERO, FALSELY: ColabFold takes a homo-oligomer
+#   branch that skips pairing altogether and writes numeric-only headers.
+#   None of this benchmark's 320 pairs has two identical chains, so it does
+#   not arise here -- but it would if the pair set changed.
+#
+#   Zero is otherwise a real measurement: MMseqs2 found no species carrying a
+#   hit for both chains. 21 of the 196 Kaggle jobs are a true zero.
+#
+#   This column is the only thing in either arm that can test whether ipTM
+#   depends on inter-chain co-evolution depth. See docs/DESIGN.md, "MSA
+#   depth". It is NOT comparable to the AF3 arm's msa_depth_paired, which
+#   comes from a different search against different databases.
+#
 # ranking_score IS LEFT EMPTY, ON PURPOSE.
 #   ColabFold's scores JSON has no such key: the run ranks models by the
 #   "multimer" metric but never writes the number out. AlphaFold-Multimer's
@@ -355,6 +410,53 @@ def a3m_depth(path):
                if line.startswith(">"))
 
 
+# A header field is "numeric" if it is nothing but a number: MMseqs2 writes
+# only numbers after an accession, so the non-numeric fields are the
+# sub-header names. See the header, "msa_depth_paired IS DERIVED FROM ...".
+NUMERIC_FIELD = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
+
+
+def a3m_header_names(header):
+    """How many sub-headers (accession names) one '>' line carries.
+
+    0 = a query-marker row ('>101', '>101<TAB>102'), 1 = an unpaired hit,
+    2+ = a paired hit, one accession per chain.
+    """
+    fields = header.lstrip(">").rstrip("\n").split("\t")
+    return sum(1 for f in fields if f and not NUMERIC_FIELD.match(f))
+
+
+def a3m_paired_depth(path):
+    """Paired-alignment depth, counted from header structure.
+
+    Returns (depth, note). `note` is non-empty when the count could not be
+    trusted, in which case `depth` is nan -- the rule is validated by the
+    fact that ColabFold writes all paired rows before all unpaired ones, so
+    a one-hit header appearing before the last two-hit header means the rule
+    has misfired on this file and nothing is written for it.
+    """
+    paired = single = 0
+    last_paired, first_single = -1, None
+    for i, line in enumerate(read_text(path).splitlines()):
+        if not line.startswith(">"):
+            continue
+        n = a3m_header_names(line)
+        if n >= 2:
+            paired += 1
+            last_paired = i
+        elif n == 1:
+            single += 1
+            if first_single is None:
+                first_single = i
+    if paired and first_single is not None and last_paired > first_single:
+        return np.nan, (f"paired/unpaired a3m blocks are interleaved "
+                        f"(a 1-hit header at line {first_single + 1} precedes "
+                        f"a 2-hit header at line {last_paired + 1}); the "
+                        f"paired-depth rule does not hold on this file, so "
+                        f"msa_depth_paired is left empty")
+    return paired, ""
+
+
 def parse_job(job_name, files, log):
     """Return (row, notes). Raises ValueError with a reason if unusable."""
     notes = []
@@ -425,12 +527,22 @@ def parse_job(job_name, files, log):
 
     # --- MSA depth, and the a3m header as a cross-check on the lengths ---
     msa_depth = np.nan
+    msa_depth_paired = np.nan
     if "a3m" in files:
         msa_depth = a3m_depth(files["a3m"])
         head = a3m_header_lengths(files["a3m"])
         if head and len(head) == 2 and sorted(head) != sorted((len_a, len_b)):
             notes.append(f"a3m header says {head} but the PDB has "
                          f"{[len_a, len_b]}; PDB used")
+        # Derived from header structure, not read from a field; the rule and
+        # its safeguard are set out in the header of this script.
+        msa_depth_paired, note_mp = a3m_paired_depth(files["a3m"])
+        if note_mp:
+            notes.append(note_mp)
+        elif msa_depth_paired > msa_depth:
+            notes.append(f"paired depth {msa_depth_paired} exceeds total "
+                         f"depth {msa_depth}; the count is wrong, left empty")
+            msa_depth_paired = np.nan
 
     rec = log.get(job_name, {})
     if rec.get("took_ambiguous"):
@@ -462,11 +574,66 @@ def parse_job(job_name, files, log):
         "fold_seconds": rec.get("fold_seconds", np.nan),
         # this arm: the rank that was read (1 = rank_001, the best model)
         "model_index": files.get("rank", np.nan),
-        # ColabFold writes a single merged a3m, so there is no separate
-        # paired-MSA depth to report
-        "msa_depth_paired": np.nan,
+        # counted from the merged a3m's header structure; see the header
+        "msa_depth_paired": msa_depth_paired,
     }
     return row, notes
+
+
+def paired_depth_report(df):
+    """What the derived paired depth looks like across the harvest.
+
+    Printed every run because the column is inferred from header structure
+    rather than read from a field (see the script header), so it should never
+    be used without its caveats in view.
+    """
+    print("\n" + "=" * 70)
+    print("PAIRED MSA DEPTH  (derived from a3m header structure, not a field)")
+    print("=" * 70)
+    if df.empty:
+        print("  no rows -- nothing to report")
+        return
+    s = pd.to_numeric(df["msa_depth_paired"], errors="coerce")
+    total = pd.to_numeric(df["msa_depth"], errors="coerce")
+    ok = s.dropna()
+    print(f"  counted for {len(ok)} of {len(df)} job(s)"
+          + ("" if len(ok) == len(df)
+             else f"; {len(df) - len(ok)} left empty -- see the notes column"))
+    if ok.empty:
+        return
+    print(f"  median {ok.median():.0f}   p10 {ok.quantile(0.10):.0f}   "
+          f"p90 {ok.quantile(0.90):.0f}   min {ok.min():.0f}   "
+          f"max {ok.max():.0f}")
+
+    zero = ok[ok == 0]
+    print(f"\n  jobs with ZERO paired sequences: {len(zero)} of {len(ok)} "
+          f"({100.0 * len(zero) / len(ok):.1f}%)")
+    print("  MMseqs2 found no species carrying a hit for both chains. For such")
+    print("  a job there is no inter-chain co-evolution signal at all, so its")
+    print("  ipTM rests on templates and the model's priors alone. These are")
+    print("  the jobs to look at first in any depth-vs-ipTM analysis.")
+    if len(zero):
+        names = sorted(df.loc[zero.index, "job_name"])
+        shown = names[:20]
+        print("  " + ", ".join(shown)
+              + (f", ... and {len(names) - len(shown)} more"
+                 if len(names) > len(shown) else ""))
+    thin = ok[(ok > 0) & (ok < 10)]
+    if len(thin):
+        print(f"  jobs with 1-9 paired sequences (effectively none): "
+              f"{len(thin)}")
+
+    frac = (ok / total.reindex(ok.index)).replace([np.inf, -np.inf], np.nan)
+    frac = frac.dropna()
+    if len(frac):
+        print(f"\n  paired rows as a fraction of total a3m depth: "
+              f"median {frac.median():.3f}   max {frac.max():.3f}")
+        print("  (msa_depth counts the query-marker rows and this does not, "
+              "so the\n  two are not on exactly the same basis; see the "
+              "header.)")
+    print("\n  NOT comparable to the af3_server arm's msa_depth_paired: that")
+    print("  one is a different search against different databases. Use this")
+    print("  column within this arm only. See docs/DESIGN.md, \"MSA depth\".")
 
 
 def direction_report(df):
@@ -746,11 +913,13 @@ def main():
              else pd.Series(dtype=float))
         if s.empty:
             why = {"ranking_score": "   (ColabFold writes none; see header)",
-                   "msa_depth_paired": "   (single merged a3m in this arm)"}
+                   "msa_depth_paired": "   (no a3m found for any job)"}
             print(f"  {c:<18}{0:>5}{'-':>12}{'-':>12}{'-':>12}{why.get(c, '')}")
             continue
         print(f"  {c:<18}{len(s):>5}{s.median():>12.3f}{s.min():>12.3f}"
               f"{s.max():>12.3f}")
+
+    paired_depth_report(df)
 
 
 if __name__ == "__main__":

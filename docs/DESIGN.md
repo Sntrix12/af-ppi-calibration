@@ -165,10 +165,31 @@ were identical. Script 07 prints this table at the end of every run.
   optimism this benchmark exists to measure. So: sample 0 for separation
   (AUROC, AP, per-tier degradation), and the SD and range above reported
   alongside it as a second result, not folded into the first.
-- A sensitivity check is cheap and should be run once: recompute the headline
-  AUROC on each of samples 1–4 and report the five values. If per-tier
-  degradation survives the choice of sample, that is worth stating; if it does
-  not, the degradation figure is not safe at this sample count.
+All of that is implemented in `scripts/09_analyse.py` rather than left to
+whoever reads the CSV:
+
+- Selection happens in one function, `select_sample()`, and its rule is
+  printed in full under "SAMPLE SELECTION" on every run — never left implicit
+  in a filter.
+- **The rule is per arm, not global.** An arm that already has one row per job
+  is passed through *unfiltered*; only an arm that really has several rows per
+  job is reduced, and then only to `--sample` (default 0), refusing outright
+  if that index is missing for any of its jobs. This matters because the
+  ColabFold arm's `model_index` is 1: a global `model_index == 0` filter would
+  delete that entire arm and then report an empty analysis instead of an
+  error. The code is built so that cannot happen, and a test confirms that a
+  mixed frame run at `--sample 0` keeps all 280 ColabFold rows and reduces the
+  AF3 arm to one row per job.
+- The duplicate-row guard now checks the full key `(source, job_name,
+  model_index)`. Repeating that key means the same sample of the same pair
+  twice, which is the thing that would actually double-count.
+- Coverage counts and per-group counts are taken over distinct `job_name`, so
+  five AF3 rows do not read as five pairs.
+- **The sensitivity check runs every time.** "SAMPLE SENSITIVITY" recomputes
+  the whole tier 1→4 curve on every sample index and prints the curves side by
+  side, flagging any metric whose t1−t4 drop changes sign between samples, or
+  moves by more than 0.05. Point estimates only — the question is whether the
+  curve moves, and the interval widths are in the main table.
 
 ### Columns that are not like for like
 
@@ -182,16 +203,20 @@ resulting offset is systematic within each arm, and its size has not been
 measured here. Do not compare `mean_plddt` across arms, or threshold it with
 one cutoff for both, without first quantifying the gap on the same structures.
 
-**`msa_depth_paired` — only the AlphaFold Server arm has it; `msa_depth`
-means different things in the two arms.**
+**`msa_depth` and `msa_depth_paired` — both arms have both, counted
+differently in each.**
 AlphaFold Server writes two alignment files per job, an unpaired and a paired
-MSA, so both depths are recorded: `msa_depth` is the unpaired count,
-`msa_depth_paired` the paired one. ColabFold writes a single merged `.a3m`,
-so `msa_depth` is that file's sequence count and `msa_depth_paired` is empty
-for every ColabFold row. Both are per-job, not per-sample — AlphaFold Server
-builds the alignment once and diffuses all five samples from it — so the same
-two numbers repeat on all five rows of an AF3 job. The measured sizes and what
-follows from them are in "MSA depth" below.
+MSA, so both depths are read straight off: `msa_depth` is the unpaired count,
+`msa_depth_paired` the paired one. ColabFold writes a single merged `.a3m`, so
+`msa_depth` is that file's sequence count and `msa_depth_paired` is **derived
+from the header structure of that merged file** rather than read from a field
+— the rule, its safeguards and its two known failure modes are in "MSA depth"
+below and in the header of `scripts/08_harvest_colabfold.py`. Both columns are
+per-job, not per-sample — AlphaFold Server builds the alignment once and
+diffuses all five samples from it — so the same two numbers repeat on all five
+rows of an AF3 job. Neither column is comparable across arms, and each carries
+a caveat (a 50,000 cap on one side, 21 unpairable jobs and 84 uncounted ones
+on the other); see below before using either.
 
 **`ranking_score` — only the AlphaFold Server arm has it.**
 AlphaFold Server writes a `ranking_score` that folds in terms of its own.
@@ -266,7 +291,7 @@ are two independent answers to it.
 
 ## MSA depth
 
-### The MSA-depth mechanism can currently be tested on the AF3 arm only
+### Paired depth is the column the mechanism lives in, and both arms now have it
 
 ipTM scores the *interface*, and inter-chain co-evolution is the main evidence
 an interface prediction has to work from: residue pairs on opposite chains
@@ -281,21 +306,42 @@ depth.) So the depth that should predict ipTM is the paired depth, not the
 total, and `msa_depth` is the wrong column to test the mechanism with in
 either arm.
 
-**As harvested, `msa_depth_paired` is populated for the `af3_server` arm and
-empty for every `colabfold` row.** On the first 60 AlphaFold Server jobs:
-median 5,974, minimum 8, maximum 50,000, with **15 of 60 jobs sitting exactly
-at 50,000** — a server-side cap, not a measurement, so those jobs are
-right-censored and must be treated as "≥ 50,000" rather than as a value.
+`msa_depth_paired` is now populated in **both** arms, but by two different
+routes, and each has a caveat that has to travel with every figure drawn from
+it.
 
-So the mechanism test — *does ipTM depend on paired MSA depth?* — can at
-present only be run on the AlphaFold Server arm. It cannot be replicated on
-the ColabFold arm, cannot be pooled across arms, and the ColabFold arm cannot
-be used to check it. With 60 jobs, a quarter of them censored at the cap, that
-is an underpowered single-arm observation, and it should be reported as one,
-not as a mechanism this benchmark has established.
+**Caveat 1 — the AlphaFold Server arm is right-censored at 50,000.** On the
+first 60 AF3 jobs: median 5,974, minimum 8, maximum 50,000, with **15 of 60
+jobs sitting exactly at 50,000**. That is a server-side cap, not a
+measurement. Those 15 must be read as "**≥ 50,000**", never as 50,000. The
+median survives it (fewer than half are capped) but the maximum, the mean, any
+regression slope and any correlation do not: they are all biased toward zero
+at the top end. A quarter of an already-small arm being censored is the main
+reason the AF3 depth result is an observation rather than a finding.
+`09_analyse.py` counts the capped jobs and says so in its output.
 
-**That gap is in the harvester, not in the data.** It would be wrong to
-describe the ColabFold arm as incapable of the test. ColabFold was run with
+**Caveat 2 — 21 of the 196 ColabFold jobs have zero paired sequences.** Not a
+small depth: *no* species carried a hit for both chains, so those predictions
+had no inter-chain co-evolution evidence at all and rest on templates and the
+model's priors. A further 24 have between 1 and 9, which is the same thing in
+practice. Zero is a real measurement here, not a parsing failure — see the
+homodimer note below. `09_analyse.py` reports the zero count **per tier**,
+because if one tier carries many more unpairable jobs than the positives do,
+part of that tier's AUROC is the model having nothing to work from, which is a
+property of how the tier was built rather than of AlphaFold's interface
+judgement.
+
+**Caveat 3 — the 84 Drive jobs are still empty.** Script 08 computes the
+paired depth from the job's `.a3m`, and the 84 jobs folded on Colab have their
+results in Drive without those files retrieved. So the ColabFold arm's paired
+depth covers **196 of 280 jobs**, and the 84 missing ones are the *first* 84
+folded, which have a different length distribution from the rest (median total
+length 209 vs 368). Any ColabFold paired-depth figure is therefore computed on
+a non-random three-quarters of the arm until those `.a3m` files are fetched
+and `08_harvest_colabfold.py` is re-run.
+
+**How the ColabFold count is obtained — it is derived, not read.** ColabFold
+was run with
 `pair_mode="unpaired_paired"`, and its single `jobname.a3m` is not an
 undifferentiated merge: read in ColabFold v1.6.3,
 `colabfold/input.py:msa_to_str` calls `pair_msa`, which returns
@@ -309,16 +355,28 @@ tabs and counting the non-numeric fields: two sub-header names means paired,
 one means unpaired.
 
 Counted that way over the 196 Kaggle `.a3m` files: **median 885, minimum 0,
-maximum 31,337, with 21 jobs at zero and 45 below 10** paired rows. None of
-the 320 pairs has two identical chains, so no job takes ColabFold's
-homo-oligomer branch and no zero here is an artefact of that; the 21 are real
-failures to pair. Those numbers are from the files, not from `scripts/`:
-**script 08 does not yet compute this**, and until it does the column stays
-empty for the ColabFold arm. Filling it is the single change that would make
-the MSA-depth question answerable on both arms, and it needs no refolding for
-the 196 Kaggle jobs — but the 84 Drive jobs would need their `.a3m` files
-retrieved, and the two arms' paired counts would still not be comparable to
-each other for the reasons in the next subsection.
+maximum 31,337, with 21 jobs at zero and 24 more between 1 and 9**. Paired
+rows are a median of 5% of total a3m depth, 67% at most.
+
+Two safeguards sit on the rule, because it is inferred rather than read:
+
+- **Contiguity.** The source writes every paired row before every unpaired
+  one, so the count is only trusted when the rows it finds are contiguous from
+  the top. If a one-hit header appears before the last two-hit header, the
+  rule has misfired on that file and `msa_depth_paired` is left empty with a
+  note rather than written wrong. No file among the 196 fails this check.
+- **A homodimer would read as zero, falsely.** ColabFold takes a
+  homo-oligomer branch that skips pairing and writes numeric-only headers.
+  None of the 320 pairs has two identical chains, so this does not arise here
+  — but it would if the pair set changed, and then the zeros would be
+  artefacts rather than measurements.
+
+Two further details, stated rather than quietly reconciled: ColabFold's own
+query-marker rows have numeric-only headers (`>101`, `>101<TAB>102`, about
+five per file, one per alignment block) and are **excluded** from the paired
+count while `msa_depth` counts every `>` line, so the two columns differ by
+that handful of rows; and this count is **not comparable to the AF3 arm's**
+`msa_depth_paired`, for the reasons in the next subsection.
 
 ### `msa_depth` is not comparable across arms
 

@@ -110,6 +110,45 @@ metrics happened to be present in the file - important here, because the
 file grows while folding runs.
 
 ==============================================================================
+ONE ROW IS NOT ONE PAIR: THE KEY IS (source, job_name, model_index)
+==============================================================================
+AlphaFold Server returns FIVE diffusion samples per job and script 07 keeps
+all five, one row each, with model_index 0-4.  ColabFold was run with
+num_models=1 and script 08 writes one row per job, at model_index 1.  So a
+scores file can hold five rows for one pair, and job_name alone does not
+identify a pair.
+
+Every statistic in this script treats one row as one pair, so a selection
+has to happen first, and it happens in ONE place: select_sample().  The rule
+is printed in full under "SAMPLE SELECTION" on every run, never left implicit
+in a filter.  The rule is per ARM, not global:
+
+  * An arm with exactly one row per job is passed through UNTOUCHED.  It is
+    not filtered on model_index at all.  This is deliberate: the ColabFold
+    arm's model_index is 1, so a global `model_index == 0` filter would
+    silently delete the entire arm and report an empty analysis rather than
+    an error.  The code is built so that cannot happen.
+
+  * An arm with several rows per job is reduced to one row per job by
+    model_index == --sample (default 0).  If that index is missing for any
+    job in that arm, the run REFUSES rather than analysing a short set.
+
+Why sample 0 is the default for the AlphaFold Server arm: it is the sample
+with the highest ranking_score in 60 of 60 jobs measured, i.e. the server's
+own best model, which is the number a user of AlphaFold Server actually sees.
+Averaging the five would report a figure no user ever sees and would smooth
+away the between-sample instability, which is itself a finding; taking the
+max would reward each pair for whichever sample happened to look best, which
+is the optimism this benchmark exists to measure.  See docs/DESIGN.md,
+"Row grain".
+
+Because that choice could flatter or flatten the result, the run also
+recomputes the whole degradation curve on EVERY sample index and prints the
+five curves side by side ("SAMPLE SENSITIVITY").  If the tier 1 -> tier 4
+drop survives the choice of sample, say so; if it does not, the drop is not
+safe at this sample count and the write-up has to say that instead.
+
+==============================================================================
 THE TWO MODES - READ THIS BEFORE RUNNING
 ==============================================================================
 --mode is required and has no default, on purpose.
@@ -191,6 +230,19 @@ METRICS = [
     ("pdockq2", +1),
     ("min_inter_pae", -1),
     ("mean_inter_pae", -1),
+]
+
+# Which column distinguishes several rows of the same pair, and which value
+# of it is the headline.  See the docstring, "ONE ROW IS NOT ONE PAIR".
+SAMPLE_COLUMN = "model_index"
+DEFAULT_SAMPLE = 0
+
+# The two MSA-depth columns, for the tier-4 confound check.  They are NOT the
+# same measurement: see docs/DESIGN.md, "MSA depth".
+DEPTH_COLUMNS = [
+    ("msa_depth", "total alignment depth (AF3: unpaired; ColabFold: merged)"),
+    ("msa_depth_paired", "paired alignment depth - the one ipTM should care "
+                         "about"),
 ]
 
 SPEC_TARGET = 0.95
@@ -379,14 +431,27 @@ def load_and_join(scores_path, map_path, mode, source=None):
                      f"({arms}).  Pass --source to pick one.  Mixing arms in "
                      "one AUROC is not meaningful - see docs/DESIGN.md.")
 
-    # Duplicate job names would silently double-count pairs.
-    dups = scores["job_name"][scores["job_name"].duplicated()].unique()
-    if len(dups):
-        sys.exit(f"ERROR: {len(dups)} job_name(s) appear more than once in "
-                 f"the scores file, e.g. {list(dups[:5])}.  Refusing to "
-                 "analyse: a duplicated pair would be counted twice.")
+    # The key is (source, job_name, model_index), NOT job_name: one pair can
+    # legitimately appear five times, once per diffusion sample.  What must
+    # never repeat is the full key - that would be the same sample of the same
+    # pair twice, and it would double-count.
+    key = [c for c in ("source", "job_name", SAMPLE_COLUMN)
+           if c in scores.columns]
+    dup_mask = scores.duplicated(subset=key, keep=False)
+    if dup_mask.any():
+        shown = (scores.loc[dup_mask, key].drop_duplicates()
+                 .head(5).to_dict("records"))
+        sys.exit(f"ERROR: the key {tuple(key)} is not unique in the scores "
+                 f"file: {int(dup_mask.sum())} row(s) collide, e.g. {shown}. "
+                 "Refusing to analyse: the same sample of the same pair would "
+                 "be counted twice.")
     if jmap["job_name"].duplicated().any():
         sys.exit("ERROR: duplicated job_name in the job map.")
+    if SAMPLE_COLUMN not in scores.columns:
+        print(f"\nWARNING: no {SAMPLE_COLUMN!r} column.  Treating every row "
+              "as its own pair;")
+        print("         if this file has several samples per job they will "
+              "all be counted.")
 
     # --- the shuffle --------------------------------------------------------
     # Permute (label, tier) TOGETHER, as a block, across all job names in the
@@ -404,12 +469,17 @@ def load_and_join(scores_path, map_path, mode, source=None):
     merged = jmap.merge(scores, on="job_name", how="inner")
 
     head("COVERAGE")
+    # Counted in PAIRS, not rows: an AF3 job contributes five rows.
     n_map = len(jmap)
-    n_scored = len(merged)
+    n_scored = int(merged["job_name"].nunique())
     n_missing = n_map - n_scored
     print(f"jobs in the map            : {n_map}  (design: {N_JOBS_EXPECTED})")
     print(f"jobs with scores           : {n_scored}  ({pct(n_scored, n_map)}%)")
     print(f"jobs still missing scores  : {n_missing}  ({pct(n_missing, n_map)}%)")
+    print(f"rows joined                : {len(merged)}"
+          + ("" if len(merged) == n_scored else
+             f"  ({len(merged) / n_scored:.1f} per job - several samples per "
+             "pair; see SAMPLE SELECTION below)"))
 
     extra = set(scores["job_name"]) - set(jmap["job_name"])
     if extra:
@@ -426,7 +496,10 @@ def load_and_join(scores_path, map_path, mode, source=None):
     groups = [("positives", 1, 0, N_POS_EXPECTED)]
     groups += [(f"tier {t}", 0, t, N_NEG_PER_TIER_EXPECTED) for t in TIERS]
     for name, lab, tier, expected in groups:
-        got = int(((merged["label"] == lab) & (merged["tier"] == tier)).sum())
+        # distinct jobs, not rows
+        got = int(merged.loc[(merged["label"] == lab)
+                             & (merged["tier"] == tier),
+                             "job_name"].nunique())
         print(f"{name:<12} {got:>7} {expected:>7} {pct(got, expected):>6}%")
 
     if n_scored == 0:
@@ -435,11 +508,128 @@ def load_and_join(scores_path, map_path, mode, source=None):
     return merged
 
 
-def build_score_columns(df):
+def sample_indices(df, source=None):
+    """The distinct model_index values present, for one arm or for all."""
+    sub = df if source is None else df[df["source"] == source]
+    if SAMPLE_COLUMN not in sub.columns:
+        return []
+    return sorted(pd.to_numeric(sub[SAMPLE_COLUMN], errors="coerce")
+                  .dropna().astype(int).unique().tolist())
+
+
+def select_sample(df, sample=DEFAULT_SAMPLE, verbose=True):
+    """
+    Reduce the frame to ONE ROW PER PAIR, per arm, and say exactly how.
+
+    The rule is deliberately per-arm.  An arm that already has one row per
+    job is passed through untouched -- it is never filtered on model_index,
+    because the ColabFold arm's index is 1 and a global `== 0` filter would
+    delete the whole arm and then report an empty analysis instead of an
+    error.  Only an arm that really has several rows per job is reduced, and
+    then only to the requested index, refusing if that index is absent.
+
+    See the module docstring, "ONE ROW IS NOT ONE PAIR".
+    """
+    if verbose:
+        head("SAMPLE SELECTION")
+        print("One row must mean one pair.  The key in the scores file is")
+        print(f"(source, job_name, {SAMPLE_COLUMN}), so an arm with several "
+              "samples per job")
+        print(f"is reduced here to {SAMPLE_COLUMN} == {sample}, and an arm "
+              "that already has one")
+        print("row per job is passed through UNFILTERED.  Both cases are "
+              "reported below.")
+        print()
+
+    if SAMPLE_COLUMN not in df.columns:
+        if verbose:
+            print(f"no {SAMPLE_COLUMN!r} column: nothing to select, every row "
+                  "kept as its own pair.")
+        return df.copy()
+
+    arms = (sorted(df["source"].dropna().unique().tolist())
+            if "source" in df.columns else [None])
+    if verbose:
+        print(f"{'arm':<14} {'rows in':>8} {'jobs':>6} "
+              f"{SAMPLE_COLUMN + ' values':<22} {'rule':<26} {'rows out':>8}")
+        print("-" * 92)
+
+    kept, problems = [], []
+    for arm in arms:
+        mask = (pd.Series(True, index=df.index) if arm is None
+                else df["source"] == arm)
+        sub = df[mask]
+        n_jobs = int(sub["job_name"].nunique())
+        present = sample_indices(sub)
+        multi = len(sub) > n_jobs
+
+        if not multi:
+            rule = "one row per job: kept"
+            chosen = sub
+        elif sample in present:
+            chosen = sub[pd.to_numeric(sub[SAMPLE_COLUMN],
+                                       errors="coerce") == sample]
+            rule = f"{SAMPLE_COLUMN} == {sample}"
+            short = n_jobs - int(chosen["job_name"].nunique())
+            if short:
+                problems.append(
+                    f"arm {arm!r}: {short} job(s) have no "
+                    f"{SAMPLE_COLUMN} == {sample} row, so selecting it would "
+                    f"analyse {short} pair(s) fewer than are scored")
+        else:
+            chosen = sub.iloc[0:0]
+            rule = "REQUESTED INDEX ABSENT"
+            problems.append(
+                f"arm {arm!r} has {len(sub)} rows over {n_jobs} job(s) but no "
+                f"{SAMPLE_COLUMN} == {sample}; it has {present}. "
+                f"Pass --sample with one of those.")
+
+        if verbose:
+            print(f"{str(arm):<14} {len(sub):>8} {n_jobs:>6} "
+                  f"{str(present):<22} {rule:<26} {len(chosen):>8}")
+        kept.append(chosen)
+
+    out = pd.concat(kept, ignore_index=True) if kept else df.iloc[0:0]
+
+    if problems:
+        sys.exit("\nERROR: sample selection cannot produce one clean row per "
+                 "pair.\n  - " + "\n  - ".join(problems)
+                 + "\n\nNothing was computed and no file was written.")
+    if out.empty:
+        sys.exit("\nERROR: sample selection left no rows at all.  Nothing to "
+                 "do.")
+
+    dup = out.duplicated(subset=[c for c in ("source", "job_name")
+                                 if c in out.columns], keep=False)
+    if dup.any():
+        sys.exit(f"ERROR: after selection {int(dup.sum())} row(s) still share "
+                 "(source, job_name).  Refusing: a pair would be counted "
+                 "twice.")
+
+    if verbose:
+        print()
+        print(f"selected {len(out)} row(s) = "
+              f"{int(out['job_name'].nunique())} pair(s).  Every statistic "
+              "below uses exactly these.")
+    return out
+
+
+def build_score_columns(df, verbose=True):
     """
     Add one oriented score column per metric, so that higher always means
     "more confident this is a real interaction".  Report what is usable.
     """
+    if not verbose:
+        usable = []
+        for name, direction in METRICS:
+            if name not in df.columns:
+                continue
+            vals = pd.to_numeric(df[name], errors="coerce")
+            df[f"_score_{name}"] = vals * direction
+            if int(vals.notna().sum()) > 0:
+                usable.append((name, direction))
+        return usable
+
     head("METRIC AVAILABILITY")
     print(f"{'metric':<16} {'direction':<22} {'present':>8} {'missing':>8}")
     print("-" * 58)
@@ -574,6 +764,97 @@ def degradation_table(res, mode):
               "code is wrong.")
 
 
+def sample_sensitivity(df_all, usable, mode, chosen_sample=DEFAULT_SAMPLE):
+    """
+    Recompute the degradation curve on EVERY diffusion sample, not just the
+    one the headline uses, and print the curves side by side.
+
+    The headline rests on a choice (sample 0).  This is the check that the
+    choice is not doing the work.  Point estimates only, no bootstrap: 2000
+    resamples x 5 samples x 6 metrics x 5 comparisons is not worth the time,
+    and the question here is whether the CURVE moves, not how wide each cell
+    is.  Read the widths off the main table.
+    """
+    head("SAMPLE SENSITIVITY: DOES THE CURVE SURVIVE THE CHOICE OF SAMPLE?")
+
+    multi = []
+    if SAMPLE_COLUMN in df_all.columns and "source" in df_all.columns:
+        for arm in sorted(df_all["source"].dropna().unique().tolist()):
+            sub = df_all[df_all["source"] == arm]
+            if len(sub) > sub["job_name"].nunique():
+                multi.append((arm, sample_indices(sub)))
+
+    if not multi:
+        print("Every arm in this file has one row per job, so there is no "
+              "sample to vary.")
+        print("Nothing to check.  (The AlphaFold Server arm would give five "
+              "per job.)")
+        return pd.DataFrame(columns=["mode", "metric", "sample", "comparison",
+                                     "auroc"])
+
+    for arm, present in multi:
+        print(f"arm {arm!r}: {len(present)} samples per job, indices "
+              f"{present}.  The headline uses {chosen_sample}.")
+    print("AUROC point estimates, no confidence intervals -- see the main "
+          "table for those.")
+
+    comparisons = ["tier1", "tier2", "tier3", "tier4", "pooled"]
+    all_idx = sorted({i for _, present in multi for i in present})
+    rows = []
+
+    for name, _direction in usable:
+        col = f"_score_{name}"
+        print()
+        print(f"--- {name} " + "-" * (74 - len(name)))
+        print(f"{'sample':<10} {'tier1':>7} {'tier2':>7} {'tier3':>7} "
+              f"{'tier4':>7} {'pooled':>7} {'t1-t4':>7}   n_pos  n_neg")
+        print("-" * 78)
+        curves = {}
+        for s in all_idx:
+            sub_df = select_sample(df_all, s, verbose=False)
+            cells, npos, nneg = {}, 0, 0
+            for comp, frame in comparison_frames(sub_df):
+                ok = frame[frame[col].notna()]
+                y = (ok["label"] == 1).to_numpy().astype(int)
+                sc = ok[col].to_numpy(dtype=float)
+                cells[comp] = (np.nan if (y == 1).sum() == 0
+                               or (y == 0).sum() == 0 else auroc(y, sc))
+                if comp == "tier4":
+                    npos, nneg = int((y == 1).sum()), int((y == 0).sum())
+                rows.append({"mode": mode, "metric": name, "sample": s,
+                             "comparison": comp, "auroc": cells[comp]})
+            drop = cells["tier1"] - cells["tier4"]
+            curves[s] = drop
+            marker = "  <- headline" if s == chosen_sample else ""
+            print(f"{s:<10} " + " ".join(f(cells[c]) + " "
+                                         for c in comparisons).rstrip()
+                  + f" {f(drop)}   {npos:>5}  {nneg:>5}{marker}")
+
+        drops = [d for d in curves.values() if not np.isnan(d)]
+        if len(drops) >= 2:
+            lo, hi = min(drops), max(drops)
+            print(f"  t1-t4 drop across samples: {lo:+.3f} to {hi:+.3f}  "
+                  f"(spread {hi - lo:.3f})")
+            if np.sign(lo) != np.sign(hi):
+                print("  !! the drop CHANGES SIGN between samples: this "
+                      "metric's degradation is")
+                print("  !! not a property of the pairs at this sample count. "
+                      "Do not report it")
+                print("  !! as a result without saying so.")
+            elif hi - lo > 0.05:
+                print("  !  the drop moves by more than 0.05 between samples. "
+                      "Report the range,")
+                print("  !  not just the headline cell.")
+
+    if mode == "shuffled":
+        print()
+        print("REMINDER: labels are scrambled.  Every curve above should sit "
+              "near 0.5 with")
+        print("a drop near zero, on every sample.")
+    return pd.DataFrame(rows, columns=["mode", "metric", "sample",
+                                       "comparison", "auroc"])
+
+
 def run_prevalence(df, usable, mode):
     head("PREVALENCE CORRECTION")
     print("Threshold fixed at the lowest value giving at least "
@@ -671,22 +952,61 @@ def msa_confound(df, mode):
           "section")
     print("supplies the evidence; it does not adjust anything.")
     print()
-    print("Caveat: for the ColabFold arm msa_depth counts a MERGED a3m, not "
-          "the paired")
-    print("alignment.  It is a proxy for depth, not the paired depth "
-          "AlphaFold scores on.")
-
-    if "msa_depth" not in df.columns:
-        print("\nmsa_depth column is absent.  Cannot run this check.")
-        return
-    depth = pd.to_numeric(df["msa_depth"], errors="coerce")
-    if depth.notna().sum() == 0:
-        print("\nmsa_depth is empty for every row.  Cannot run this check.")
-        return
-
+    print("TWO DEPTH COLUMNS, AND THEY ARE NOT THE SAME QUESTION:")
+    print("  msa_depth         total alignment depth.  For the AF3 arm the "
+          "UNPAIRED count;")
+    print("                    for the ColabFold arm the MERGED a3m.  A "
+          "proxy for depth.")
+    print("  msa_depth_paired  the PAIRED depth - rows where one species has "
+          "a hit for")
+    print("                    both chains.  Inter-chain coevolution can only "
+          "come from")
+    print("                    these, so this is the column ipTM should "
+          "actually track.")
+    print("Neither is comparable ACROSS arms (different searches, different")
+    print("databases); both are read within one arm.  See docs/DESIGN.md, "
+          "\"MSA depth\".")
     print()
-    print(f"msa_depth present for {int(depth.notna().sum())} of {len(df)} "
-          "scored jobs")
+    print("Right-censoring: the AF3 arm caps msa_depth_paired at 50000.  A "
+          "job at")
+    print("exactly 50000 means \">= 50000\", not 50000, and 15 of the first 60 "
+          "AF3 jobs")
+    print("sit there.  Medians below are unaffected unless more than half are "
+          "capped;")
+    print("maxima and correlations are.  Capped jobs are counted and reported.")
+
+    for col, what in DEPTH_COLUMNS:
+        depth_block(df, col, what, mode)
+    zero_paired_block(df, mode)
+
+
+def depth_block(df, col, what, mode):
+    rule("-")
+    print(f"{col}  --  {what}")
+    rule("-")
+    if col not in df.columns:
+        print(f"{col} column is absent.  Cannot run this check.")
+        return
+    depth = pd.to_numeric(df[col], errors="coerce")
+    if depth.notna().sum() == 0:
+        print(f"{col} is empty for every row.  Cannot run this check.")
+        if col == "msa_depth_paired":
+            print("For the ColabFold arm this means the harvest predates the "
+                  "paired-depth")
+            print("count in script 08; re-run 08 on the results folder.  The "
+                  "84 Drive jobs")
+            print("need their .a3m files fetched first - see docs/DESIGN.md.")
+        return
+
+    n_have = int(depth.notna().sum())
+    print(f"{col} present for {n_have} of {len(df)} scored jobs")
+    if n_have < len(df):
+        print(f"  {len(df) - n_have} job(s) have no value and drop out of "
+              "every figure in this block.")
+    capped = int((depth == 50000).sum())
+    if capped:
+        print(f"  {capped} job(s) sit exactly at 50000, the AF3 server cap: "
+              "read those as \">= 50000\".")
     print()
     print(f"{'group':<12} {'n':>5} {'median':>10} {'q25':>10} {'q75':>10} "
           f"{'min':>8} {'max':>8}")
@@ -720,8 +1040,7 @@ def msa_confound(df, mode):
     # Correlation within the positives only - the clean test of whether
     # depth buys confidence when the pair is genuinely real.
     print()
-    print("Correlation between msa_depth and iptm, WITHIN THE POSITIVES "
-          "ONLY:")
+    print(f"Correlation between {col} and iptm, WITHIN THE POSITIVES ONLY:")
     print("  (restricting to positives removes the label from the picture, "
           "so any")
     print("   correlation here is depth buying confidence on its own)")
@@ -767,6 +1086,11 @@ def msa_confound(df, mode):
               "partly a depth")
         print("  effect and should not be read as interface discrimination "
               "on its own.")
+    if capped:
+        print(f"  CAVEAT: {capped} of these jobs are capped at 50000, so the "
+              "correlation is")
+        print("  computed on right-censored data and is biased toward zero at "
+          "the top end.")
     if mode == "shuffled":
         print()
         print("NOTE: labels are scrambled, so 'positives' here is a random "
@@ -774,6 +1098,65 @@ def msa_confound(df, mode):
         print("jobs.  The correlation is still a real correlation over that "
               "subset, but it")
         print("is not the positives' correlation.")
+
+
+def zero_paired_block(df, mode):
+    """How many pairs have NO inter-chain coevolution signal at all, per tier.
+
+    A job with zero paired sequences has nothing for the interface head to
+    work from except templates and the model's priors.  If those jobs are not
+    spread evenly across the tiers, the degradation curve is partly a
+    pairability effect and not an interface effect, so the counts belong next
+    to the depth medians rather than in a footnote.
+    """
+    rule("-")
+    print("JOBS WITH ZERO PAIRED SEQUENCES, PER TIER")
+    rule("-")
+    if "msa_depth_paired" not in df.columns:
+        print("msa_depth_paired column is absent.  Cannot count.")
+        return
+    paired = pd.to_numeric(df["msa_depth_paired"], errors="coerce")
+    if paired.notna().sum() == 0:
+        print("msa_depth_paired is empty for every row.  Cannot count.")
+        return
+
+    print("Zero paired rows = MMseqs2 (or AF3's search) found no species with "
+          "a hit for")
+    print("both chains, so the prediction has NO inter-chain coevolution "
+          "evidence at all.")
+    print()
+    print(f"{'group':<12} {'with value':>11} {'zero':>6} {'%':>6} "
+          f"{'1-9':>6} {'capped':>7}")
+    print("-" * 52)
+
+    def row(label, mask):
+        v = paired[mask].dropna()
+        if v.empty:
+            print(f"{label:<12} {0:>11} {'-':>6} {'-':>6} {'-':>6} {'-':>7}")
+            return
+        z = int((v == 0).sum())
+        thin = int(((v > 0) & (v < 10)).sum())
+        cap = int((v == 50000).sum())
+        print(f"{label:<12} {len(v):>11} {z:>6} {pct(z, len(v)):>5}% "
+              f"{thin:>6} {cap:>7}")
+
+    row("positives", df["label"] == 1)
+    for t in TIERS:
+        row(f"tier {t}", (df["label"] == 0) & (df["tier"] == t))
+
+    print()
+    print("Read the 'zero' column across the rows, not down it.  If one tier "
+          "carries")
+    print("many more unpairable jobs than the positives do, part of that "
+          "tier's AUROC")
+    print("is the model having nothing to go on, which is a property of the "
+          "tier's")
+    print("construction and not of AlphaFold's interface judgement.")
+    if mode == "shuffled":
+        print()
+        print("NOTE: labels are scrambled, so these groups are random subsets "
+              "and the")
+        print("counts say nothing about the real tiers.")
 
 
 # ---------------------------------------------------------------------------
@@ -844,7 +1227,8 @@ def resolve_outputs(mode, out_metrics, out_prevalence):
     return m, p
 
 
-def require_complete(scores_path, map_path, source, allow_partial):
+def require_complete(scores_path, map_path, source, allow_partial,
+                     sample=DEFAULT_SAMPLE):
     """
     The gate on --mode final.  Returns the number of jobs still missing (0
     unless --allow-partial was passed).
@@ -867,6 +1251,11 @@ def require_complete(scores_path, map_path, source, allow_partial):
                      "column.")
     if source is not None and "source" in scores.columns:
         scores = scores[scores["source"] == source]
+
+    # Count the rows that will ACTUALLY be analysed, not every sample: an
+    # AF3 job contributes five rows and only one of them is the headline.
+    # select_sample reads model_index and source only, never a label.
+    scores = select_sample(scores, sample, verbose=False)
 
     if len(map_jobs) != N_JOBS_EXPECTED:
         sys.exit(f"REFUSING TO UNBLIND: the job map has {len(map_jobs)} "
@@ -1090,6 +1479,14 @@ def main():
                     help=f"job map CSV (default {JOB_MAP_CSV})")
     ap.add_argument("--source", default=None,
                     help="restrict to one folding arm, e.g. colabfold")
+    ap.add_argument("--sample", type=int, default=DEFAULT_SAMPLE,
+                    help=f"which diffusion sample is the headline, for an arm "
+                         f"that has several rows per job (default "
+                         f"{DEFAULT_SAMPLE}: the AF3 server's own best "
+                         f"model). An arm with one row per job is never "
+                         f"filtered by this, whatever its model_index is. "
+                         f"Every sample is reported either way under SAMPLE "
+                         f"SENSITIVITY.")
     ap.add_argument("--notes", default=str(NOTES_MD),
                     help=f"where --mode final records the unblinding date "
                          f"(default {NOTES_MD})")
@@ -1134,7 +1531,7 @@ def main():
     n_missing = 0
     if args.mode == "final":
         n_missing = require_complete(args.scores, args.job_map, args.source,
-                                     args.allow_partial)
+                                     args.allow_partial, args.sample)
     elif args.allow_partial:
         print("note: --allow-partial has no effect in --mode shuffled, "
               "which never required a complete set.")
@@ -1144,18 +1541,27 @@ def main():
     else:
         banner_final()
 
-    df = load_and_join(args.scores, args.job_map, args.mode, args.source)
+    # df_all keeps EVERY row, including all five samples of an AF3 job; df is
+    # the one-row-per-pair frame every statistic runs on.
+    df_all = load_and_join(args.scores, args.job_map, args.mode, args.source)
 
     # The moment of unblinding is the join, so record it immediately -
     # before any statistic can fail and leave the record unwritten.
     if args.mode == "final":
-        record_unblinding(args.scores, args.job_map, len(df),
+        record_unblinding(args.scores, args.job_map,
+                          int(df_all["job_name"].nunique()),
                           len(pd.read_csv(args.job_map)),
                           notes_path=args.notes, partial=n_missing > 0)
 
-    usable = build_score_columns(df)
+    # Oriented score columns go on the full frame first, so the sensitivity
+    # check can re-select samples without rebuilding them each time.
+    build_score_columns(df_all, verbose=False)
+    df = select_sample(df_all, args.sample, verbose=True)
+
+    usable = build_score_columns(df, verbose=True)
     res = run_metrics(df, usable, args.mode)
     degradation_table(res, args.mode)
+    sample_sensitivity(df_all, usable, args.mode, args.sample)
     prev = run_prevalence(df, usable, args.mode)
     msa_confound(df, args.mode)
 
