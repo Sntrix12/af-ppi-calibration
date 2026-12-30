@@ -16,7 +16,7 @@
 #     fold_job_0001/
 #       fold_job_0001_job_request.json           the request: name, sequences
 #       fold_job_0001_summary_confidences_0.json iptm, ptm, ranking_score, ...
-#       ... _1 ... _4                            five models, best first
+#       ... _1 ... _4                            five diffusion samples
 #       fold_job_0001_full_data_0.json           pae matrix, per-atom plddt,
 #                                                token_chain_ids
 #       fold_job_0001_model_0.cif                the structure
@@ -25,9 +25,31 @@
 #       templates/...
 #
 #   The job name is taken from the file prefix: "fold_X_summary..." -> X.
-#   Of the five models the one with the highest ranking_score is used (in the
-#   sample these files were already in descending order, but it is read from
-#   the data rather than assumed), and its index is recorded.
+#
+# ONE ROW PER SAMPLE, FIVE ROWS PER JOB.
+#   AlphaFold Server returns five diffusion samples per job, not one answer.
+#   Every sample has its own summary_confidences_N.json AND its own
+#   full_data_N.json, so iptm, ptm, ranking_score, mean_plddt and both
+#   inter-chain PAE columns are all per-sample quantities. This script writes
+#   all five, one row each, with model_index 0..4. It does not pick a winner:
+#   picking one would throw away the only direct measurement of how stable a
+#   confidence score is for a given pair, which is the thing this benchmark is
+#   about. The run ends with a report of that spread.
+#
+#   Two columns are per-JOB and are therefore repeated identically on all five
+#   rows: msa_depth and msa_depth_paired. AF3 builds the alignment once and
+#   diffuses every sample from it, so there is no per-sample MSA.
+#   len_a and len_b are per-sample as written but must agree across samples;
+#   the run warns if they do not.
+#
+#   A sample that cannot be parsed is a failure for that sample alone -- the
+#   other four are still written -- and the run prints how many jobs ended up
+#   with fewer than five rows.
+#
+# THE SCORES ARE ROUNDED TO TWO DECIMALS by the server: iptm, ptm and
+#   ranking_score all arrive as e.g. 0.9, 0.23. The spread across samples is
+#   therefore quantised in steps of 0.01, which sets a floor on any SD computed
+#   from them. This is the server's rounding, not ours.
 #
 #   ColabFold writes something completely different (log.txt, *_scores_rank_*
 #   .json, *_relaxed_rank_*.pdb). This script does NOT read that. Run
@@ -84,6 +106,14 @@ SOURCE = "af3_server"
 N_JOBS = 320
 JOB_RE = re.compile(r"^job_\d{4}$")
 
+# AlphaFold Server returns five diffusion samples per job. Used only to decide
+# what counts as a short job in the report -- the parser reads whatever indices
+# are actually on disk.
+N_SAMPLES = 5
+# A job whose iptm moves more than this across its five samples is counted and
+# listed in the spread report.
+SPREAD_THRESHOLD = 0.05
+
 # "source" is first so it shows in any preview: every row says which
 # prediction arm it came from, because the two are not interchangeable
 # (see docs/DESIGN.md, "Cross-arm comparability").
@@ -92,8 +122,9 @@ COLUMNS = ["source", "job_name", "iptm", "ptm", "ranking_score", "mean_plddt",
            "pdockq2", "pdockq2_ab", "pdockq2_ba",
            "msa_depth", "min_inter_pae", "mean_inter_pae",
            "len_a", "len_b", "n_recycles", "fold_seconds",
-           # kept for reproducibility: which of the five models was used, and
-           # the paired-MSA depth (AF3 writes two .a3m files per job)
+           # model_index is which of the five diffusion samples this row IS
+           # (0..4); msa_depth_paired is per-job and repeats on all five rows
+           # (AF3 writes two .a3m files per job)
            "model_index", "msa_depth_paired"]
 NUMERIC = [c for c in COLUMNS if c not in ("job_name", "source")]
 
@@ -173,29 +204,53 @@ def a3m_depth(job, pattern):
 
 
 def parse_job(job):
-    """Return a row dict. Raises ValueError with a reason if it cannot."""
+    """Parse every diffusion sample of one job.
+
+    Returns (rows, sample_failures): one row dict per sample that could be
+    read, and a list of human-readable reasons for the ones that could not.
+    Raises ValueError if the job yields nothing at all.
+    """
     summaries = job.find(r"_summary_confidences_\d+\.json$")
     if not summaries:
         raise ValueError("no summary_confidences JSON")
 
-    # Best model = highest ranking_score (read, not assumed from file order).
-    best, best_idx, best_score = None, None, -np.inf
+    name = job_name_of(job)
+    # Per-JOB, not per-sample: AF3 builds the alignment once and diffuses all
+    # five samples from it. The same two numbers go on all five rows.
+    depth_unpaired = a3m_depth(job, r"unpaired_msa.*\.a3m$")
+    depth_paired = a3m_depth(job, r"paired_msa.*\.a3m$")
+
+    rows, sample_failures = [], []
     for n in summaries:
-        d = job.read_json(n)
-        if "ranking_score" not in d:
-            raise ValueError(f"{Path(n).name} has no ranking_score "
-                             f"(keys: {sorted(d)[:6]})")
-        idx = int(re.search(r"_(\d+)\.json$", n).group(1))
-        if d["ranking_score"] > best_score:
-            best, best_idx, best_score = d, idx, d["ranking_score"]
+        m = re.search(r"_(\d+)\.json$", n)
+        if not m:
+            sample_failures.append(f"{Path(n).name}: no sample index in name")
+            continue
+        idx = int(m.group(1))
+        try:
+            rows.append(parse_sample(job, n, idx, name,
+                                     depth_unpaired, depth_paired))
+        except Blinded:
+            raise
+        except Exception as e:
+            sample_failures.append(f"sample {idx}: {type(e).__name__}: {e}")
 
-    for k in ("iptm", "ptm"):
-        if k not in best:
-            raise ValueError(f"summary model {best_idx} has no {k!r}")
+    if not rows:
+        raise ValueError("; ".join(sample_failures) or "no sample parsed")
+    return rows, sample_failures
 
-    full = job.find(rf"_full_data_{best_idx}\.json$")
+
+def parse_sample(job, summary_name, idx, name, depth_unpaired, depth_paired):
+    """One row: diffusion sample `idx` of this job. Raises ValueError with a
+    reason if that sample cannot be read."""
+    conf = job.read_json(summary_name)
+    for k in ("iptm", "ptm", "ranking_score"):
+        if k not in conf:
+            raise ValueError(f"summary has no {k!r} (keys: {sorted(conf)[:6]})")
+
+    full = job.find(rf"_full_data_{idx}\.json$")
     if not full:
-        raise ValueError(f"no full_data JSON for model {best_idx}")
+        raise ValueError(f"no full_data JSON for sample {idx}")
     fd = job.read_json(full[0])
     for k in ("pae", "token_chain_ids", "atom_plddts"):
         if k not in fd:
@@ -225,10 +280,10 @@ def parse_job(job):
 
     return {
         "source": SOURCE,
-        "job_name": job_name_of(job),
-        "iptm": float(best["iptm"]),
-        "ptm": float(best["ptm"]),
-        "ranking_score": float(best["ranking_score"]),
+        "job_name": name,
+        "iptm": float(conf["iptm"]),
+        "ptm": float(conf["ptm"]),
+        "ranking_score": float(conf["ranking_score"]),
         "mean_plddt": float(plddt.mean()),
         # see header: not AF3 outputs. The _ab / _ba pair exists only to keep
         # the schema identical to the ColabFold arm, where they are real.
@@ -238,15 +293,15 @@ def parse_job(job):
         "pdockq2": np.nan,
         "pdockq2_ab": np.nan,
         "pdockq2_ba": np.nan,
-        "msa_depth": a3m_depth(job, r"unpaired_msa.*\.a3m$"),
+        "msa_depth": depth_unpaired,     # per-job, repeated on all five rows
         "min_inter_pae": float(inter.min()),
         "mean_inter_pae": float(inter.mean()),
         "len_a": len_a,
         "len_b": len_b,
         "n_recycles": np.nan,   # see header: not recorded by AF3 server
         "fold_seconds": np.nan,  # see header: not recorded by AF3 server
-        "model_index": best_idx,
-        "msa_depth_paired": a3m_depth(job, r"paired_msa.*\.a3m$"),
+        "model_index": idx,
+        "msa_depth_paired": depth_paired,  # per-job, as above
     }
 
 
@@ -292,6 +347,100 @@ def inspect(results_dir, limit=2):
         print(f"\n(showing {limit} of {len(units)} units)")
 
 
+# --------------------------------------------------------------- report ----
+def report_sample_spread(df):
+    """How much does ipTM move across the five diffusion samples of one job?
+
+    Same shape as the directional report in 08_harvest_colabfold.py: it is a
+    property of the measurement, printed every run so it cannot be forgotten.
+    Nothing here is split by anything -- there is nothing to split by, and
+    that is the point.
+    """
+    print("\n" + "=" * 70)
+    print("SPREAD OF ipTM ACROSS THE FIVE DIFFUSION SAMPLES")
+    print("=" * 70)
+    if df.empty:
+        print("  no rows -- nothing to report")
+        return
+
+    g = df.groupby("job_name")["iptm"]
+    per_job = pd.DataFrame({
+        "n": g.size(),
+        # Population SD (ddof=0): these five samples ARE the population AF3
+        # returned, not a sample drawn from a larger one.
+        "sd": g.std(ddof=0),
+        "range": g.max() - g.min(),
+        "iptm_min": g.min(),
+        "iptm_max": g.max(),
+    })
+    full = per_job[per_job["n"] == N_SAMPLES]
+    short = per_job[per_job["n"] != N_SAMPLES]
+
+    print(f"  jobs: {len(per_job)}   with all {N_SAMPLES} samples: {len(full)}"
+          f"   with fewer: {len(short)}")
+    if len(short):
+        print("  !! jobs with fewer than five rows (see the failures CSV): "
+              + ", ".join(f"{j} (n={int(r)})"
+                          for j, r in short["n"].items()))
+    print("  computed over every job that has at least 2 samples.")
+
+    usable = per_job[per_job["n"] >= 2]
+    if usable.empty:
+        print("  fewer than 2 samples anywhere -- no spread to measure")
+        return
+
+    print(f"\n  {'statistic':<18}{'median':>10}{'p90':>10}{'max':>10}")
+    for label, col in (("SD of iptm", "sd"), ("range (max-min)", "range")):
+        s = usable[col].dropna()
+        print(f"  {label:<18}{s.median():>10.3f}{s.quantile(0.90):>10.3f}"
+              f"{s.max():>10.3f}")
+
+    over = usable[usable["range"] > SPREAD_THRESHOLD]
+    pct = 100.0 * len(over) / len(usable)
+    print(f"\n  jobs whose ipTM range exceeds {SPREAD_THRESHOLD}: "
+          f"{len(over)} of {len(usable)}  ({pct:.1f}%)")
+    if len(over):
+        worst = over.sort_values("range", ascending=False).head(10)
+        print("  the widest (job_name, ipTM min -> max, range):")
+        for j, r in worst.iterrows():
+            print(f"    {j}  {r['iptm_min']:.2f} -> {r['iptm_max']:.2f}"
+                  f"   range {r['range']:.2f}")
+        if len(over) > len(worst):
+            print(f"    ... and {len(over) - len(worst)} more above "
+                  f"{SPREAD_THRESHOLD}")
+
+    # Does sample 0 deserve to be the headline? Read, never assumed.
+    if "ranking_score" in df:
+        best_is_0 = counted = 0
+        for _, grp in df.groupby("job_name"):
+            rs = pd.to_numeric(grp["ranking_score"], errors="coerce")
+            if rs.notna().sum() < 2:
+                continue
+            counted += 1
+            if int(grp.loc[rs.idxmax(), "model_index"]) == 0:
+                best_is_0 += 1
+        if counted:
+            print(f"\n  sample 0 has the highest ranking_score in "
+                  f"{best_is_0} of {counted} jobs"
+                  + ("  (so sample 0 == the server's own best model)"
+                     if best_is_0 == counted else
+                     "  !! not always -- see docs/DESIGN.md before using "
+                     "sample 0 as the headline"))
+
+    # len_a / len_b must not move between samples of the same job.
+    bad_len = [j for j, grp in df.groupby("job_name")
+               if grp["len_a"].nunique() > 1 or grp["len_b"].nunique() > 1]
+    if bad_len:
+        print(f"\n  !! {len(bad_len)} job(s) have different chain lengths in "
+              f"different samples: {bad_len[:5]}")
+        print("  !! that should be impossible; the chain assignment is suspect.")
+
+    print("\n  NOTE: AlphaFold Server rounds iptm to two decimals, so every")
+    print("  spread above is quantised in steps of 0.01. An SD of 0.000 means")
+    print("  all five samples reported the same two-decimal value, not that")
+    print("  the underlying predictions were identical.")
+
+
 # ----------------------------------------------------------------- main ----
 def main():
     ap = argparse.ArgumentParser(
@@ -329,7 +478,13 @@ def main():
         job = None
         try:
             job = Job(u)
-            rows.append(parse_job(job))
+            job_rows, sample_failures = parse_job(job)
+            rows.extend(job_rows)
+            # A sample that failed while its siblings parsed: recorded, but the
+            # job is not thrown away.
+            for reason in sample_failures:
+                failures.append({"job_name": job_rows[0]["job_name"],
+                                 "source": u.name, "reason": reason})
         except Blinded:
             raise
         except Exception as e:
@@ -345,7 +500,7 @@ def main():
                 job.close()
 
     df = pd.DataFrame(rows, columns=COLUMNS) if rows else pd.DataFrame(columns=COLUMNS)
-    df = df.sort_values("job_name").reset_index(drop=True)
+    df = df.sort_values(["job_name", "model_index"]).reset_index(drop=True)
 
     # Jobs with no results at all. The expected names come from the naming
     # convention and a count -- NOT from job_map.csv.
@@ -368,10 +523,12 @@ def main():
     fails = fails.sort_values("job_name") if not fails.empty else fails
     fails.to_csv(args.failures, index=False)
 
-    print(f"\nwrote {args.out}  ({len(df)} rows, sorted by job_name, "
-          f"source={SOURCE!r})")
+    n_jobs = df["job_name"].nunique() if len(df) else 0
+    print(f"\nwrote {args.out}  ({len(df)} rows, sorted by job_name then "
+          f"model_index, source={SOURCE!r})")
     print(f"wrote {args.failures}  ({len(fails)} failures)")
-    print(f"\nrows written: {len(df)}")
+    print(f"\nrows written: {len(df)}  "
+          f"({n_jobs} job(s) x up to {N_SAMPLES} diffusion samples)")
     print(f"failures:     {len(fails)}")
     if not fails.empty:
         print("failure reasons:")
@@ -380,7 +537,8 @@ def main():
 
     # Pooled statistics only. Never split by anything -- there is nothing to
     # split by here, and that is the point.
-    print("\nper-column statistics, ALL jobs pooled:")
+    print("\nper-column statistics, ALL rows pooled (five samples per job, so"
+          "\neach job contributes five rows to every figure below):")
     print(f"  {'column':<18}{'n':>5}{'median':>12}{'min':>12}{'max':>12}")
     for c in NUMERIC:
         s = pd.to_numeric(df[c], errors="coerce").dropna() if len(df) else pd.Series(dtype=float)
@@ -394,6 +552,8 @@ def main():
             continue
         print(f"  {c:<18}{len(s):>5}{s.median():>12.3f}{s.min():>12.3f}"
               f"{s.max():>12.3f}")
+
+    report_sample_spread(df)
 
 
 if __name__ == "__main__":

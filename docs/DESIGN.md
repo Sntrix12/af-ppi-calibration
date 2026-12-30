@@ -118,10 +118,57 @@ schema:
 | `colabfold` | ColabFold (AlphaFold 2-Multimer v3) | `scripts/08_harvest_colabfold.py` | `data/final/scores_blind_colabfold.csv` |
 
 Both write the same 21 columns, `source` first, so the two files concatenate.
-**Concatenating them is not the same as pooling them.** The columns below
-either mean different things in the two arms or exist in only one. Any
-analysis that crosses arms has to say which of these applies, and any figure
-that mixes them has to be split or faceted by `source`.
+**Concatenating them is not the same as pooling them.** The two arms do not
+even have the same row grain (below), and the columns after that either mean
+different things in the two arms or exist in only one. Any analysis that
+crosses arms has to say which of these applies, and any figure that mixes them
+has to be split or faceted by `source`.
+
+### Row grain: five AlphaFold Server rows per job, one ColabFold row
+
+AlphaFold Server returns **five diffusion samples per job**, each with its own
+`summary_confidences_N.json` and its own `full_data_N.json`. Script 07 keeps
+all five, one row each, with `model_index` 0–4. ColabFold was run with
+`num_models=1`, so script 08 writes a single row per job, at `model_index` 1.
+
+The decision to keep all five, rather than reduce each job to its best model,
+is deliberate: the five samples are the only direct measurement of how stable
+a confidence score is for a given pair, and this benchmark is about exactly
+that stability. Reducing first would have destroyed the measurement before it
+was looked at. Measured on the first 60 AlphaFold Server jobs:
+
+| ipTM across the five samples of one job | median | p90 | max |
+|---|---|---|---|
+| SD (population, ddof=0) | 0.008 | 0.038 | 0.107 |
+| range (max − min) | 0.020 | 0.101 | 0.230 |
+
+**15 of 60 jobs (25%) move more than 0.05 in ipTM between samples of the same
+pair**, and the widest moves 0.23 (`job_0029`, 0.17 → 0.40). The server rounds
+ipTM to two decimals, so all of these are quantised in steps of 0.01; an SD of
+0.000 means the five samples agreed to two decimals, not that the predictions
+were identical. Script 07 prints this table at the end of every run.
+
+**Consequences, none of them optional:**
+
+- `job_name` is not a unique key. The key is (`source`, `job_name`,
+  `model_index`).
+- Any count, median or AUROC taken over the raw concatenation is weighted 5:1
+  toward the AlphaFold Server arm. Anything that treats one row as one pair
+  must select one row per job first.
+- **The headline uses sample 0; the spread is reported separately.** Sample 0
+  is `ranking_score`-best in 60 of 60 jobs — read from the data, not assumed
+  from file order — so it is the server's own best model, which is the number
+  a user of AlphaFold Server would actually see. Using the per-job *mean* ipTM
+  instead would report a figure no user ever sees and would quietly smooth
+  away the instability that is itself a finding; using the per-job *max* would
+  reward each pair for whichever sample happened to look best, which is the
+  optimism this benchmark exists to measure. So: sample 0 for separation
+  (AUROC, AP, per-tier degradation), and the SD and range above reported
+  alongside it as a second result, not folded into the first.
+- A sensitivity check is cheap and should be run once: recompute the headline
+  AUROC on each of samples 1–4 and report the five values. If per-tier
+  degradation survives the choice of sample, that is worth stating; if it does
+  not, the degradation figure is not safe at this sample count.
 
 ### Columns that are not like for like
 
@@ -135,14 +182,16 @@ resulting offset is systematic within each arm, and its size has not been
 measured here. Do not compare `mean_plddt` across arms, or threshold it with
 one cutoff for both, without first quantifying the gap on the same structures.
 
-**`msa_depth_paired` — only the AlphaFold Server arm has it.**
+**`msa_depth_paired` — only the AlphaFold Server arm has it; `msa_depth`
+means different things in the two arms.**
 AlphaFold Server writes two alignment files per job, an unpaired and a paired
 MSA, so both depths are recorded: `msa_depth` is the unpaired count,
 `msa_depth_paired` the paired one. ColabFold writes a single merged `.a3m`,
 so `msa_depth` is that file's sequence count and `msa_depth_paired` is empty
-for every ColabFold row. The two arms' `msa_depth` values are therefore
-counting different things as well: one is the unpaired alignment alone, the
-other a merged alignment. Treat MSA depth as within-arm only.
+for every ColabFold row. Both are per-job, not per-sample — AlphaFold Server
+builds the alignment once and diffuses all five samples from it — so the same
+two numbers repeat on all five rows of an AF3 job. The measured sizes and what
+follows from them are in "MSA depth" below.
 
 **`ranking_score` — only the AlphaFold Server arm has it.**
 AlphaFold Server writes a `ranking_score` that folds in terms of its own.
@@ -188,10 +237,12 @@ The `af3_server` arm has all six columns empty; they exist there only so the
 two CSVs keep an identical 21-column schema.
 
 **`model_index` — different meaning per arm.**
-AlphaFold Server returns five diffusion samples per job; `model_index` is the
-0-based index of the one with the highest `ranking_score`. ColabFold returns
-ranked models; `model_index` is the rank that was read (1 = `rank_001`, the
-best). The numbers are not on the same scale and should not be compared.
+In the AlphaFold Server arm it is which of the five diffusion samples the row
+*is*, 0–4, and all five are present (see "Row grain" above). In the ColabFold
+arm it is the rank that was read, and with `num_models=1` that is always
+1 (`rank_001`, the best). So `model_index == 0` selects the AF3 headline row
+and `model_index == 1` selects the ColabFold row: the same filter cannot do
+both, and the numbers are not on the same scale.
 
 **`n_recycles` and `fold_seconds` — only the ColabFold arm has them.**
 They are parsed from ColabFold's `log.txt` (`took 70.9s (3 recycles)`).
@@ -212,6 +263,91 @@ Even for these, the underlying predictors differ (AlphaFold 3 vs AlphaFold
 not evidence about the pairs. The benchmark's question — how fast separation
 degrades from Tier 1 to Tier 4 — is answered within an arm, and the two arms
 are two independent answers to it.
+
+## MSA depth
+
+### The MSA-depth mechanism can currently be tested on the AF3 arm only
+
+ipTM scores the *interface*, and inter-chain co-evolution is the main evidence
+an interface prediction has to work from: residue pairs on opposite chains
+that vary together across species. That evidence can only come from a
+**paired** alignment, where row *i* of chain A's alignment and row *i* of
+chain B's alignment come from the same organism. An unpaired alignment,
+however deep, carries within-chain co-evolution only and says nothing about
+which chain-A residue sits across from which chain-B residue. (It is not the
+*only* input — templates and whatever the model has learned about complexes in
+general also contribute — but it is the only one that scales with alignment
+depth.) So the depth that should predict ipTM is the paired depth, not the
+total, and `msa_depth` is the wrong column to test the mechanism with in
+either arm.
+
+**As harvested, `msa_depth_paired` is populated for the `af3_server` arm and
+empty for every `colabfold` row.** On the first 60 AlphaFold Server jobs:
+median 5,974, minimum 8, maximum 50,000, with **15 of 60 jobs sitting exactly
+at 50,000** — a server-side cap, not a measurement, so those jobs are
+right-censored and must be treated as "≥ 50,000" rather than as a value.
+
+So the mechanism test — *does ipTM depend on paired MSA depth?* — can at
+present only be run on the AlphaFold Server arm. It cannot be replicated on
+the ColabFold arm, cannot be pooled across arms, and the ColabFold arm cannot
+be used to check it. With 60 jobs, a quarter of them censored at the cap, that
+is an underpowered single-arm observation, and it should be reported as one,
+not as a mechanism this benchmark has established.
+
+**That gap is in the harvester, not in the data.** It would be wrong to
+describe the ColabFold arm as incapable of the test. ColabFold was run with
+`pair_mode="unpaired_paired"`, and its single `jobname.a3m` is not an
+undifferentiated merge: read in ColabFold v1.6.3,
+`colabfold/input.py:msa_to_str` calls `pair_msa`, which returns
+`pair_sequences(paired_msa, …) + "\n" + pad_sequences(unpaired_msa, …)` — the
+paired rows first, then the unpaired ones — and `pair_sequences` builds a
+paired row's header by appending the second chain's header to the first with
+the leading `>` replaced by a tab (`line.replace(">", "\t", 1)` for every
+chain after the first). A paired row is therefore a header line naming a hit
+for *both* chains, and the count is recoverable by splitting the header on
+tabs and counting the non-numeric fields: two sub-header names means paired,
+one means unpaired.
+
+Counted that way over the 196 Kaggle `.a3m` files: **median 885, minimum 0,
+maximum 31,337, with 21 jobs at zero and 45 below 10** paired rows. None of
+the 320 pairs has two identical chains, so no job takes ColabFold's
+homo-oligomer branch and no zero here is an artefact of that; the 21 are real
+failures to pair. Those numbers are from the files, not from `scripts/`:
+**script 08 does not yet compute this**, and until it does the column stays
+empty for the ColabFold arm. Filling it is the single change that would make
+the MSA-depth question answerable on both arms, and it needs no refolding for
+the 196 Kaggle jobs — but the 84 Drive jobs would need their `.a3m` files
+retrieved, and the two arms' paired counts would still not be comparable to
+each other for the reasons in the next subsection.
+
+### `msa_depth` is not comparable across arms
+
+The two arms' `msa_depth` numbers count different things (unpaired alignment
+vs merged alignment) and come from different pipelines — AlphaFold Server's
+own search versus ColabFold's MMseqs2 against UniRef + Environmental — so
+they also differ in size by a large factor:
+
+| set | n | median `msa_depth` |
+|---|---|---|
+| `af3_server`, 60 jobs | 60 | 3,025 |
+| `colabfold`, 280 jobs (merged file) | 280 | 12,330 |
+| `colabfold`, the 196 Kaggle jobs alone | 196 | 12,855 |
+
+That is the ~4× gap. Because those are different sets of pairs, it was also
+checked pair-by-pair on the **55 jobs folded by both arms**: the per-pair
+ratio (ColabFold ÷ AlphaFold Server) has median 2.85 and runs from 0.49 to
+915, and ColabFold is the deeper of the two in 51 of the 55. Spearman
+correlation between the two depths on those 55 pairs is 0.61 — related, as two
+searches over overlapping databases should be, but nowhere near
+interchangeable.
+
+So `msa_depth` is a **within-arm covariate only**. It may be used to ask
+whether deep alignments score higher inside one arm; it may not be used as a
+shared axis, binned with one set of cut-offs across arms, or offered as an
+explanation for a difference *between* arms. Within the AlphaFold Server arm
+the unpaired and paired depths are themselves related but not redundant
+(paired ÷ unpaired has median 2.53 on the 55 common jobs), so if both are used
+as covariates that collinearity has to be stated.
 
 ## Limitations
 
